@@ -45,6 +45,8 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
 5. **跑通首个子代理任务（可选）**：加 `--enable-delegate` 启动网关，以 `--remote-debugging-port=9222 --user-data-dir=<独立目录>` 启动已登录 Gemini 的 Chrome，运行 `gemlatch delegate --task-file task.md --mention <应用名> --new-chat --format json`。
 
+> **排障提示**：模式一（本地 Coding Agent）请运行 `gemlatch doctor --skip-cdp` 检查本地网关（Windows 检查公网 HTTPS 隧道连通可运行 `.\scripts\verify-public.ps1 -FullSmoke`）；模式二（`--enable-delegate`）全链路排查请直接运行 `gemlatch doctor`。
+
 ## 两种模式
 
 ### 本地 Coding Agent（默认安全模式）

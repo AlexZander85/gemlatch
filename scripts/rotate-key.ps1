@@ -48,7 +48,7 @@ try {
             }
         } catch { }
     }
-    if ([string]::IsNullOrWhiteSpace($Tunnel)) { $Tunnel = 'cloudflared' }
+    if ([string]::IsNullOrWhiteSpace($Tunnel)) { $Tunnel = 'auto' }
 
     & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
     Write-Host 'Previous route stopped. Rotating the 256-bit key and starting a new tunnel...' -ForegroundColor Cyan

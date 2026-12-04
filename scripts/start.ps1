@@ -9,7 +9,7 @@ param(
     # For automated diagnostics only; normal interactive use prints the full URL.
     [switch]$RedactUrl,
     [ValidateSet('cloudflared', 'ngrok', 'auto')]
-    [string]$Tunnel = 'cloudflared',
+    [string]$Tunnel = 'auto',
     [string]$NgrokDomain = $env:GEMLATCH_NGROK_DOMAIN,
     [ValidateSet('auto', 'http2', 'quic')]
     [string]$TunnelProtocol = 'auto',
@@ -240,7 +240,7 @@ try {
     if ($resolvedTunnel -eq 'ngrok') {
         $existingApi = $null
         try { $existingApi = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 1 -Proxy $null } catch { }
-        if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1 -Tunnel ngrok.' }
+        if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1, or pass -Tunnel cloudflared.' }
         $ngrokArgs = @('http', "127.0.0.1:$Port", '--log=stdout', '--log-format=logfmt')
         if ($null -ne $ngrokSpec) { $ngrokArgs += $ngrokSpec.Flag }
         $domainVal = if ($null -ne $ngrokSpec) { $ngrokSpec.Value } else { '' }
@@ -252,9 +252,10 @@ try {
             if ($tunnelProcess.HasExited) {
                 $tail = Get-TailLines (Read-TunnelLog)
                 $hint = ''
-                if ($tail -match 'ERR_NGROK_4018|authtoken') { $hint = ' Run: ngrok config add-authtoken <your-token>.' }
+                if ($tail -match 'ERR_NGROK_4018|authtoken') { $hint = ' Run: ngrok config add-authtoken <your-token> (or pass -Tunnel cloudflared to use cloudflared instead).' }
                 elseif ($tail -match 'ERR_NGROK_3200|ERR_NGROK_15013|domain') { $hint = ' Verify -NgrokDomain in your ngrok dashboard.' }
-                elseif ($tail -match '4040|address already in use') { $hint = ' Port 4040 is in use by another ngrok process.' }
+                elseif ($tail -match '4040|address already in use') { $hint = ' Port 4040 is in use by another ngrok process (or pass -Tunnel cloudflared).' }
+                else { $hint = ' Check your ngrok setup (e.g. ngrok config add-authtoken <your-token>) or pass -Tunnel cloudflared.' }
                 throw "ngrok exited early.$hint`nTunnel log tail:`n$tail"
             }
             try {
@@ -271,7 +272,7 @@ try {
         }
         if ([string]::IsNullOrWhiteSpace($origin)) {
             $tail = Get-TailLines (Read-TunnelLog)
-            throw "ngrok did not expose an HTTPS tunnel on 127.0.0.1:4040/api/tunnels within 15 seconds.`nTunnel log tail:`n$tail"
+            throw "ngrok did not expose an HTTPS tunnel on 127.0.0.1:4040/api/tunnels within 15 seconds. Check your ngrok setup (e.g. ngrok config add-authtoken <your-token>) or pass -Tunnel cloudflared.`nTunnel log tail:`n$tail"
         }
         $gatewayProcess.Refresh(); $tunnelProcess.Refresh()
         if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before startup completed.' }

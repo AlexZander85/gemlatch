@@ -1,6 +1,6 @@
-# GemLatch v0.4 `delegate` 使用指南
+# GemLatch `delegate` 使用指南
 
-GemLatch v0.4 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验收门 + 交叉审查 + 批量队列**，让 Antigravity（或任何本地 CLI/IDE Agent）仅负责规划、验收与交付，把高 Token 的读码、改码与编译修错闭环交给已登录的 Gemini Web Custom MCP App 执行。
+GemLatch 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验收门 + 交叉审查 + 批量队列**，让 Antigravity（或任何本地 CLI/IDE Agent）仅负责规划、验收与交付，把高 Token 的读码、改码与编译修错闭环交给已登录的 Gemini Web Custom MCP App 执行。
 
 ## 1. 启动前提
 
@@ -65,11 +65,38 @@ gemlatch workspace set D:\path\to\another\project --port 3006
 # 6. 派单时自动热切工作区（无需重启网关）
 gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\project --mention gemlatch --new-chat --format json
 
-# 7. v0.4 模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
+# 7. 任务模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
 gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Pro,Thinking" --format json
 
 # 8. 顺序执行批量任务队列（全部完成后只唤醒一次）
 gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Pro,Thinking" --format json
+```
+
+#### `gemlatch doctor` 输出样例
+
+当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
+
+```text
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.0, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
+[FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
+  Hint: Chrome 136+ requires a dedicated --user-data-dir. Launch Chrome in PowerShell: $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; & $chrome --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\gemlatch-chrome-profile" (macOS: open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"; Linux: google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile")
+[SKIP] gemini_tab: skipped because CDP connection failed
+[SKIP] gemini_login: skipped because CDP connection failed
+[SKIP] gemini_input: skipped because CDP connection failed
+Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch doctor`.
+```
+
+全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode` 与 `web_model`：
+
+```text
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.0, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
+[PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
+[PASS] gemini_tab: found 'Gemini' (https://gemini.google.com/app/9f3eb000901ad530)
+[PASS] gemini_login: logged in (ready_state=complete)
+[PASS] gemini_input: input_ready=true, ui_mode=task, web_model=Pro, url=https://gemini.google.com/app/9f3eb000901ad530
+Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 ```
 
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
@@ -123,7 +150,7 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 - **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`gemlatch workspace set <PATH>` 或 `gemlatch delegate --workspace <DIR>`（以及派单脚本 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
 - **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
 
-### 2.4 v0.4 核心特性速览
+### 2.4 核心特性速览
 
 - **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
 - **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
