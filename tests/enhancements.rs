@@ -29,6 +29,7 @@ impl Workspace {
             tools,
         )
     }
+    #[cfg(windows)]
     fn with_shell() -> (Self, AgentTools) {
         let config = include_str!("../allowlist.toml")
             .replace("allow_shell_exec = false", "allow_shell_exec = true");
