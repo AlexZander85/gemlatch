@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const KEY_LENGTH: usize = 43;
+const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -399,8 +400,15 @@ fn load_key(path: &Path, rotate: bool) -> AppResult<SecretKey> {
     Ok(key)
 }
 
-async fn authenticate_mcp(
-    State(key): State<Arc<SecretKey>>,
+#[derive(Clone)]
+struct McpAuthState {
+    key: Arc<SecretKey>,
+    max_body_bytes: usize,
+}
+
+async fn authenticate_mcp_with_limit(
+    key: &SecretKey,
+    max_body_bytes: usize,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
@@ -413,7 +421,35 @@ async fn authenticate_mcp(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if matches!(
+        *request.method(),
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    ) {
+        if let Some(content_length) = request
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            && content_length > max_body_bytes
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, max_body_bytes)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let request = Request::from_parts(parts, axum::body::Body::from(bytes));
+        return Ok(next.run(request).await);
+    }
     Ok(next.run(request).await)
+}
+
+async fn authenticate_mcp(
+    State(auth): State<McpAuthState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    authenticate_mcp_with_limit(&auth.key, auth.max_body_bytes, request, next).await
 }
 
 fn local_headers(headers: &HeaderMap) -> bool {
@@ -636,6 +672,17 @@ fn app(
     port: u16,
     shutdown: CancellationToken,
 ) -> Router {
+    app_with_max_mcp_body(server, manager, key, port, shutdown, MAX_MCP_BODY_BYTES)
+}
+
+fn app_with_max_mcp_body(
+    server: McpServer,
+    manager: Arc<WorkspaceManager>,
+    key: SecretKey,
+    port: u16,
+    shutdown: CancellationToken,
+    max_body_bytes: usize,
+) -> Router {
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let tool_count = tool_definitions_with_options(server.tool_options()).len();
@@ -663,7 +710,10 @@ fn app(
     let mcp = Router::new()
         .route_service("/mcp/{secret_key}", service)
         .route_layer(middleware::from_fn_with_state(
-            Arc::new(key),
+            McpAuthState {
+                key: Arc::new(key),
+                max_body_bytes,
+            },
             authenticate_mcp,
         ));
     let local = Router::new()
@@ -1226,5 +1276,157 @@ mod tests {
                 "unexpected version output for {flag}: {text}"
             );
         }
+    }
+
+    async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let key_file = dir.path().join("secret.key");
+        let key = load_key(&key_file, false).unwrap();
+        let key_str = std::str::from_utf8(&key.0).unwrap().to_owned();
+        let protected = vec![allowlist.clone(), key_file.clone()];
+
+        let tools = AgentTools::new_with_options(&root, &allowlist, false, protected.clone())
+            .unwrap()
+            .with_shell_exec(false)
+            .with_delegate(false)
+            .unwrap();
+        let guard = ExecutionGuard::new();
+        let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+        let manager = Arc::new(WorkspaceManager {
+            current: shared.clone(),
+            switch_lock: tokio::sync::Mutex::new(()),
+            allowlist_path: allowlist,
+            key_file_path: key_file,
+            allow_shell_exec: false,
+            enable_delegate: false,
+            unrestricted_fs: false,
+            protected_paths: protected,
+        });
+        let server = McpServer::from_shared(shared, guard, ToolOptions::default());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let router =
+            app_with_max_mcp_body(server, manager, key, addr.port(), shutdown.clone(), 2048);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let port = addr.port();
+
+        // 1. POST /mcp/wrong-key -> 404
+        let resp1 = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp/wrong-key HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(resp1.starts_with("HTTP/1.1 404"), "resp1: {resp1}");
+
+        // 2. GET / and GET /mcp -> 404
+        let resp2a = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp2a.starts_with("HTTP/1.1 404"), "resp2a: {resp2a}");
+        let resp2b = send_raw_http(
+            addr,
+            &format!("GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp2b.starts_with("HTTP/1.1 404"), "resp2b: {resp2b}");
+
+        // 3. Valid key + invalid MCP-Protocol-Version -> 400
+        let resp3 = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nMCP-Protocol-Version: 1999-01-01\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(resp3.starts_with("HTTP/1.1 400"), "resp3: {resp3}");
+
+        // 4a. Valid key + oversized Content-Length -> 413
+        let oversized = "a".repeat(3000);
+        let resp4a = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{oversized}",
+                oversized.len()
+            ),
+        )
+        .await;
+        assert!(resp4a.starts_with("HTTP/1.1 413"), "resp4a: {resp4a}");
+
+        // 4b. Valid key + oversized chunked body -> 413
+        let chunk_hex = format!("{:x}", oversized.len());
+        let resp4b = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nMCP-Protocol-Version: 2025-11-25\r\nTransfer-Encoding: chunked\r\n\r\n{chunk_hex}\r\n{oversized}\r\n0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp4b.starts_with("HTTP/1.1 413"), "resp4b: {resp4b}");
+
+        // 5. Valid key + valid initialize -> 200
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+        let resp5 = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        )
+        .await;
+        assert!(resp5.starts_with("HTTP/1.1 200"), "resp5: {resp5}");
+
+        // 6. GET /health isolation checks
+        let resp6a = send_raw_http(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp6a.starts_with("HTTP/1.1 403"), "resp6a: {resp6a}");
+
+        let resp6b = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp6b.starts_with("HTTP/1.1 403"), "resp6b: {resp6b}");
+
+        let resp6c = send_raw_http(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp6c.starts_with("HTTP/1.1 200"), "resp6c: {resp6c}");
+
+        shutdown.cancel();
+        server_task.abort();
     }
 }

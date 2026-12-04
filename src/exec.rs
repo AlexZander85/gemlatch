@@ -967,4 +967,33 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(res.output.contains("rustc"), "output: {}", res.output);
     }
+
+    #[test]
+    fn python_allowlist_blocks_mutating_flags_and_allows_source_paths() {
+        let (_temp, root, path) = config(include_str!("../examples/allowlist.python.toml"));
+        let executor = AllowlistExecutor::load(&root, path).unwrap();
+
+        assert!(executor.validate("ruff_check", &["--fix".into()]).is_err());
+        assert!(
+            executor
+                .validate("ruff_check", &["--unsafe-fixes".into()])
+                .is_err()
+        );
+        assert!(
+            executor
+                .validate("ruff_check", &["src/app.py".into()])
+                .is_ok()
+        );
+
+        assert!(
+            executor
+                .validate("mypy_check", &["--install-types".into()])
+                .is_err()
+        );
+        assert!(
+            executor
+                .validate("mypy_check", &["src/app.py".into()])
+                .is_ok()
+        );
+    }
 }

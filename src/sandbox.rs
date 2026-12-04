@@ -409,4 +409,33 @@ mod tests {
             Err(SandboxError::ProtectedPath(_))
         ));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_junction_escape() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "outside").unwrap();
+        let junction = root.path().join("junc");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let sandbox = SandboxPath::new(root.path()).unwrap();
+        let res_existing = sandbox.resolve_existing("junc/secret.txt");
+        let res_write = sandbox.resolve_for_write("junc/new.txt");
+
+        let _ = fs::remove_dir(&junction);
+
+        assert!(matches!(res_existing, Err(SandboxError::OutsideRoot(_))));
+        assert!(matches!(res_write, Err(SandboxError::OutsideRoot(_))));
+    }
 }

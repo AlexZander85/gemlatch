@@ -312,6 +312,29 @@ mod tests {
         assert!(resolve_cwd(root.path(), Some("escape")).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cwd_rejects_junction_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let junction = root.path().join("escape");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let res = resolve_cwd(root.path(), Some("escape"));
+        let _ = std::fs::remove_dir(&junction);
+        assert!(res.is_err());
+    }
+
     #[test]
     fn powershell_argument_is_utf16le_base64_with_encoding_prelude() {
         let command = build_command("Write-Output '中文🙂'", Shell::PowerShell).unwrap();

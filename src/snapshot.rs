@@ -293,7 +293,9 @@ impl SnapshotManager {
 
         let mut temporary = NamedTempFile::new_in(parent)?;
         let mut backup = File::open(source)?;
+        let permissions = backup.metadata()?.permissions();
         io::copy(&mut backup, &mut temporary)?;
+        temporary.as_file().set_permissions(permissions)?;
         temporary.as_file().sync_all()?;
         temporary
             .persist(&safe_target)
@@ -366,5 +368,31 @@ mod tests {
 
         manager.restore_snapshot(None).unwrap();
         assert!(!temp.path().join(target).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("script.sh");
+        fs::write(&file, "#!/bin/sh\necho v1\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manager = SnapshotManager::new(temp.path()).unwrap();
+        let snapshot_id = manager
+            .create_snapshot(std::slice::from_ref(&PathBuf::from("script.sh")))
+            .unwrap();
+
+        fs::write(&file, "#!/bin/sh\necho v2\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        manager.restore_snapshot(Some(&snapshot_id)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "#!/bin/sh\necho v1\n");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }
