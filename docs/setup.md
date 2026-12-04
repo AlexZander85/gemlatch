@@ -19,7 +19,7 @@ Download the matching archive from [GitHub Releases](https://github.com/DicSeek/
 | Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 | macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 
-Portable Windows note: `scripts/start.ps1` supports `-Tunnel cloudflared` (default), `-Tunnel ngrok`, or `-Tunnel auto` (prefers `ngrok` if installed, else `cloudflared`). Install `ngrok` (`winget install Ngrok.Ngrok && ngrok config add-authtoken <token>`) or `cloudflared` (`winget install Cloudflare.cloudflared`), or drop `ngrok.exe` / `cloudflared.exe` into the extraction root.
+Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` on Linux/macOS); Windows `start.bat` / `scripts/start.ps1` stores generated runtime files under `.runtime/secret.key`. `scripts/start.ps1` supports `-Tunnel cloudflared` (default), `-Tunnel ngrok`, or `-Tunnel auto` (prefers `ngrok` if installed, else `cloudflared`). Install `ngrok` (`winget install Ngrok.Ngrok && ngrok config add-authtoken <token>`) or `cloudflared` (`winget install Cloudflare.cloudflared`), or drop `ngrok.exe` / `cloudflared.exe` into the extraction root.
 
 ### 2. Build from Source (Optional)
 
@@ -61,7 +61,7 @@ On startup, `start.ps1` generates/reuses `.runtime/secret.key`, launches the sel
 ./target/release/gemlatch --unrestricted-fs --root /path/to/projects --allowlist ./allowlist.toml
 ```
 
-Keep `--allowlist` outside `--root` (startup fails closed otherwise). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
+Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secret.key` does not exist yet, `gemlatch` auto-creates it on first run with `0600` permissions (omit `--key-file` to default to `secret.key` alongside the binary; Windows `scripts/start.ps1` uses `.runtime/secret.key`). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
 ## Connect in Gemini Web
 
