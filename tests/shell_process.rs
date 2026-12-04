@@ -1,4 +1,6 @@
-use gemlatch::{process, shell};
+use gemlatch::process;
+#[cfg(windows)]
+use gemlatch::shell;
 
 use std::io::Write;
 use std::time::Duration;
@@ -162,13 +164,12 @@ async fn assert_process_exited(pid: u32) {
         loop {
             // An orphaned descendant can remain a zombie until the host's init
             // reaps it; that is already terminated, not a surviving process.
-            if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
-                if stat
+            if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await
+                && stat
                     .rsplit_once(')')
                     .is_some_and(|(_, rest)| rest.starts_with(" Z"))
-                {
-                    break;
-                }
+            {
+                break;
             }
             if unsafe { libc::kill(pid as i32, 0) } == -1 {
                 assert_eq!(

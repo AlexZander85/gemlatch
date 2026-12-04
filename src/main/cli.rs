@@ -1,0 +1,296 @@
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
+use gemlatch::task_bus::{
+    DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
+};
+
+use super::AppResult;
+
+#[derive(Parser)]
+#[command(
+    about = "Turn Gemini Web into a local Coding Agent & Antigravity Subagent — loopback-only Streamable HTTP MCP gateway & delegate CLI",
+    version,
+    subcommand_negates_reqs = true
+)]
+pub(super) struct Cli {
+    #[command(subcommand)]
+    pub(super) command: Option<Commands>,
+    #[arg(long, value_parser = parse_root)]
+    pub(super) root: Option<PathBuf>,
+    #[arg(long, default_value = "127.0.0.1")]
+    pub(super) host: String,
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Defaults to allowlist.toml alongside the executable, not in the workspace.
+    #[arg(long)]
+    pub(super) allowlist: Option<PathBuf>,
+    /// Defaults to secret.key alongside the executable, not in the workspace.
+    /// Required to be passed explicitly by local launch scripts.
+    #[arg(long)]
+    pub(super) key_file: Option<PathBuf>,
+    /// Opt into unrestricted shell_exec. Off by default (safe-by-default).
+    #[arg(long)]
+    pub(super) enable_shell_exec: bool,
+    /// Opt into delegation task bus tools (get_pending_task, report_task_done).
+    #[arg(long)]
+    pub(super) enable_delegate: bool,
+    /// Opt into unrestricted filesystem mode (cross-directory/absolute access;
+    /// allowlist.toml and secret.key remain protected). Off by default.
+    #[arg(long)]
+    pub(super) unrestricted_fs: bool,
+    #[arg(long)]
+    pub(super) rotate_key: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Commands {
+    /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
+    Delegate(Box<DelegateArgs>),
+    /// Execute a sequential batch queue of delegated tasks from a JSON manifest.
+    DelegateBatch(DelegateBatchArgs),
+    /// Manage delegated tasks or probe Chrome CDP connectivity.
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// Inspect or hot-switch the active workspace root on a running local gateway.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum WorkspaceAction {
+    /// Show the current gateway workspace root and filesystem mode.
+    Get {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Hot-switch the gateway workspace root when no task or write is active.
+    Set {
+        path: PathBuf,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum CliFormat {
+    Json,
+    Markdown,
+}
+
+#[derive(Args)]
+pub(super) struct DelegateArgs {
+    /// Path to a markdown/text task specification file.
+    #[arg(long, conflicts_with = "prompt")]
+    pub(super) task_file: Option<PathBuf>,
+    /// Inline task prompt.
+    #[arg(long, conflicts_with = "task_file")]
+    pub(super) prompt: Option<String>,
+    /// Repeatable task constraint.
+    #[arg(long = "constraint")]
+    pub(super) constraints: Vec<String>,
+    /// Repeatable server-side acceptance command (executed on report_task_done; supports preset:<name>).
+    #[arg(long = "acceptance")]
+    pub(super) acceptance_commands: Vec<String>,
+    /// Repeatable plain-text acceptance note (passed to Web as acceptance_criteria).
+    #[arg(long = "acceptance-note")]
+    pub(super) acceptance_criteria: Vec<String>,
+    /// Working directory for acceptance commands (relative to workspace root, or absolute in unrestricted mode).
+    #[arg(long)]
+    pub(super) acceptance_cwd: Option<String>,
+    /// Per-command timeout in seconds for acceptance commands (default 180, max 600).
+    #[arg(long, default_value_t = DEFAULT_ACCEPTANCE_TIMEOUT_SEC)]
+    pub(super) acceptance_timeout_sec: u64,
+    /// Maximum report_task_done attempts before acceptance gate marks task failed (default 3, range 1..=10).
+    #[arg(long, default_value_t = DEFAULT_MAX_ACCEPTANCE_RETRIES)]
+    pub(super) max_acceptance_retries: u32,
+    /// Task template injecting standardized instructions into get_pending_task.
+    #[arg(long, value_enum)]
+    pub(super) template: Option<TaskTemplate>,
+    /// Repeatable workspace-relative context file hint.
+    #[arg(long = "context-file")]
+    pub(super) context_files: Vec<String>,
+    /// Optional review feedback for --continue rework rounds.
+    #[arg(long)]
+    pub(super) review_feedback: Option<String>,
+    /// Local gemlatch gateway port.
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    #[arg(long)]
+    pub(super) mention: Option<String>,
+    /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
+    #[arg(long)]
+    pub(super) ui_mode: Option<String>,
+    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
+    #[arg(long = "web-model")]
+    pub(super) web_models: Vec<String>,
+    /// Start a fresh Gemini Web chat (default).
+    #[arg(long, conflicts_with = "continue_chat")]
+    pub(super) new_chat: bool,
+    /// Reuse the previous Gemini Web chat tab and skip @-mention.
+    #[arg(long = "continue", conflicts_with = "new_chat")]
+    pub(super) continue_chat: bool,
+    /// Cancel any currently active task before submitting this one.
+    #[arg(long)]
+    pub(super) force: bool,
+    /// Overall delegation timeout in seconds.
+    #[arg(long, default_value_t = 600)]
+    pub(super) timeout_sec: u64,
+    /// Grace period in seconds when an Allow/Deny card is detected; 0 exits immediately.
+    #[arg(long, default_value_t = 180)]
+    pub(super) approval_timeout_sec: u64,
+    /// Disable automatic one-time nudge when DOM settles without report_task_done.
+    #[arg(long)]
+    pub(super) no_nudge: bool,
+    /// Opt into parsing a matching-task_id GEMLATCH_DONE text sentinel as fallback (blocked when acceptance_commands are configured).
+    #[arg(long)]
+    pub(super) allow_text_sentinel: bool,
+    /// Output format on stdout.
+    #[arg(long, value_enum, default_value_t = CliFormat::Json)]
+    pub(super) format: CliFormat,
+    /// Optional TOML file overriding built-in Gemini Web DOM selectors.
+    #[arg(long)]
+    pub(super) selectors: Option<PathBuf>,
+    /// Optional target workspace directory; auto-switches gateway before delegating if different.
+    #[arg(long)]
+    pub(super) workspace: Option<PathBuf>,
+    /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
+    #[arg(long)]
+    pub(super) report_path: Option<PathBuf>,
+    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
+    pub(super) max_stdout_bytes: usize,
+    /// Run a second independent read-only Gemini Web session to cross-review changes.
+    #[arg(long)]
+    pub(super) cross_review: bool,
+    /// Candidate model(s) for cross-review session (defaults to --web-model).
+    #[arg(long = "review-model")]
+    pub(super) review_models: Vec<String>,
+    /// Timeout in seconds for cross-review session (default 300).
+    #[arg(long, default_value_t = 300)]
+    pub(super) review_timeout_sec: u64,
+    /// Exit with code 14 if cross-review finds BLOCKER or CHANGES_REQUESTED.
+    #[arg(long)]
+    pub(super) fail_on_review_blocker: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DelegateBatchArgs {
+    /// Path to JSON batch manifest file.
+    #[arg(long)]
+    pub(super) batch_file: PathBuf,
+    /// Local gemlatch gateway port.
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    #[arg(long)]
+    pub(super) mention: Option<String>,
+    /// Default Gemini Web UI mode (or GEMLATCH_UI_MODE env).
+    #[arg(long)]
+    pub(super) ui_mode: Option<String>,
+    /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
+    #[arg(long = "web-model")]
+    pub(super) web_models: Vec<String>,
+    /// Stop queue on general task failure (blocking errors always abort).
+    #[arg(long)]
+    pub(super) stop_on_error: bool,
+    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
+    pub(super) max_stdout_bytes: usize,
+    /// Optional path overriding full batch report JSON output.
+    #[arg(long)]
+    pub(super) report_path: Option<PathBuf>,
+    /// Output format on stdout.
+    #[arg(long, value_enum, default_value_t = CliFormat::Json)]
+    pub(super) format: CliFormat,
+    /// Optional TOML file overriding built-in Gemini Web DOM selectors.
+    #[arg(long)]
+    pub(super) selectors: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum TaskAction {
+    /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
+    ProbeCdp {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
+    /// Inspect status and MCP heartbeat for a task (or the latest task).
+    Status {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: Option<String>,
+    },
+    /// Cancel an active task.
+    Cancel {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: String,
+        #[arg(long)]
+        abort_inflight: bool,
+    },
+    /// Submit a task directly to the local task bus without driving Chrome.
+    Submit {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, conflicts_with = "prompt")]
+        task_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "task_file")]
+        prompt: Option<String>,
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        #[arg(long = "acceptance")]
+        acceptance_commands: Vec<String>,
+        #[arg(long = "acceptance-note")]
+        acceptance_criteria: Vec<String>,
+        #[arg(long)]
+        acceptance_cwd: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_ACCEPTANCE_TIMEOUT_SEC)]
+        acceptance_timeout_sec: u64,
+        #[arg(long, default_value_t = DEFAULT_MAX_ACCEPTANCE_RETRIES)]
+        max_acceptance_retries: u32,
+        #[arg(long, value_enum)]
+        template: Option<TaskTemplate>,
+        #[arg(long = "context-file")]
+        context_files: Vec<String>,
+        #[arg(long)]
+        review_feedback: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+// Let an explicitly empty root reach run(), which reports it with exit(1)
+// instead of clap's default PathBuf parser rejecting it with exit(2).
+fn parse_root(value: &str) -> Result<PathBuf, std::convert::Infallible> {
+    Ok(PathBuf::from(value))
+}
+
+pub(super) fn resolve_prompt(
+    task_file: Option<PathBuf>,
+    prompt: Option<String>,
+) -> AppResult<String> {
+    if let Some(path) = task_file {
+        return Ok(fs::read_to_string(path)?);
+    }
+    if let Some(text) = prompt {
+        return Ok(text);
+    }
+    Err(io::Error::other("either --task-file or --prompt must be provided").into())
+}
