@@ -144,6 +144,8 @@ pub struct PageProbe {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SentinelDone {
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub status: ReportStatus,
     pub summary: String,
     #[serde(default)]

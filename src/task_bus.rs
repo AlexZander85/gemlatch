@@ -154,6 +154,30 @@ pub struct TaskReport {
     pub reported_at: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReportSubmission {
+    pub status: ReportStatus,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+    pub verification: Option<String>,
+    pub blockers: Vec<String>,
+    pub questions: Vec<String>,
+    pub risk_points: Vec<String>,
+    pub acceptance_passed: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcceptanceRecordInput {
+    pub total_duration_ms: u64,
+    pub results: Vec<AcceptanceCommandResult>,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+    pub verification: Option<String>,
+    pub blockers: Vec<String>,
+    pub questions: Vec<String>,
+    pub risk_points: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub task_id: String,
@@ -476,19 +500,21 @@ impl TaskBus {
         Ok(Some(record))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn report_task_done(
         &self,
         task_id: &str,
-        status: ReportStatus,
-        summary: String,
-        changed_files: Vec<String>,
-        verification: Option<String>,
-        blockers: Vec<String>,
-        questions: Vec<String>,
-        risk_points: Vec<String>,
-        acceptance_passed: Option<bool>,
+        submission: ReportSubmission,
     ) -> Result<TaskRecord, TaskBusError> {
+        let ReportSubmission {
+            status,
+            summary,
+            changed_files,
+            verification,
+            blockers,
+            questions,
+            risk_points,
+            acceptance_passed,
+        } = submission;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -532,19 +558,21 @@ impl TaskBus {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_acceptance_pass_and_complete(
         &self,
         task_id: &str,
-        total_duration_ms: u64,
-        results: Vec<AcceptanceCommandResult>,
-        summary: String,
-        changed_files: Vec<String>,
-        verification: Option<String>,
-        blockers: Vec<String>,
-        questions: Vec<String>,
-        risk_points: Vec<String>,
+        input: AcceptanceRecordInput,
     ) -> Result<TaskRecord, TaskBusError> {
+        let AcceptanceRecordInput {
+            total_duration_ms,
+            results,
+            summary,
+            changed_files,
+            verification,
+            blockers,
+            questions,
+            risk_points,
+        } = input;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -595,19 +623,21 @@ impl TaskBus {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_acceptance_failure(
         &self,
         task_id: &str,
-        total_duration_ms: u64,
-        results: Vec<AcceptanceCommandResult>,
-        summary: String,
-        changed_files: Vec<String>,
-        verification: Option<String>,
-        mut blockers: Vec<String>,
-        questions: Vec<String>,
-        risk_points: Vec<String>,
+        input: AcceptanceRecordInput,
     ) -> Result<(TaskRecord, bool, u32), TaskBusError> {
+        let AcceptanceRecordInput {
+            total_duration_ms,
+            results,
+            summary,
+            changed_files,
+            verification,
+            mut blockers,
+            questions,
+            risk_points,
+        } = input;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -993,14 +1023,16 @@ mod tests {
         let started = tokio::time::Instant::now();
         bus.report_task_done(
             &created.task_id,
-            ReportStatus::Completed,
-            "All done".into(),
-            vec!["src/lib.rs".into()],
-            Some("cargo check ok".into()),
-            vec![],
-            vec![],
-            vec![],
-            None,
+            ReportSubmission {
+                status: ReportStatus::Completed,
+                summary: "All done".into(),
+                changed_files: vec!["src/lib.rs".into()],
+                verification: Some("cargo check ok".into()),
+                blockers: vec![],
+                questions: vec![],
+                risk_points: vec![],
+                acceptance_passed: None,
+            },
         )
         .unwrap();
 

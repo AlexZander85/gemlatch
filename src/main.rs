@@ -16,9 +16,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, MAX_COMPACT_REPORT_BYTES,
-    OutputFormat, emit_error_json, parse_web_model_candidates, run_delegate, run_delegate_batch,
-    run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_workspace_get,
-    run_workspace_set,
+    OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates, run_delegate,
+    run_delegate_batch, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit,
+    run_workspace_get, run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
@@ -183,6 +183,9 @@ struct DelegateArgs {
     /// Disable automatic one-time nudge when DOM settles without report_task_done.
     #[arg(long)]
     no_nudge: bool,
+    /// Opt into parsing a matching-task_id GEMLATCH_DONE text sentinel as fallback (blocked when acceptance_commands are configured).
+    #[arg(long)]
+    allow_text_sentinel: bool,
     /// Output format on stdout.
     #[arg(long, value_enum, default_value_t = CliFormat::Json)]
     format: CliFormat,
@@ -1062,6 +1065,7 @@ async fn main() {
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
                 nudge_once: !args.no_nudge,
+                allow_text_sentinel: args.allow_text_sentinel,
                 format,
                 selectors_path: args.selectors,
                 workspace: args.workspace,
@@ -1153,17 +1157,19 @@ async fn main() {
                     Ok(p) => {
                         run_task_submit(
                             port,
-                            &p,
-                            constraints,
-                            acceptance_criteria,
-                            acceptance_commands,
-                            acceptance_cwd,
-                            acceptance_timeout_sec,
-                            max_acceptance_retries,
-                            template,
-                            context_files,
-                            review_feedback,
-                            force,
+                            TaskSubmitOptions {
+                                prompt: p,
+                                constraints,
+                                acceptance_criteria,
+                                acceptance_commands,
+                                acceptance_cwd,
+                                acceptance_timeout_sec,
+                                max_acceptance_retries,
+                                template,
+                                context_files,
+                                review_feedback,
+                                force,
+                            },
                         )
                         .await
                     }

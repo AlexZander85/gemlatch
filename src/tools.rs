@@ -26,7 +26,10 @@ use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
 use crate::state::{CommandRecord, WorkspaceLedger};
-use crate::task_bus::{AcceptanceCommandResult, ReportStatus, TaskBus, TaskStatus};
+use crate::task_bus::{
+    AcceptanceCommandResult, AcceptanceRecordInput, ReportStatus, ReportSubmission, TaskBus,
+    TaskStatus,
+};
 
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
@@ -39,7 +42,7 @@ type ToolResult<T> = Result<T, ToolError>;
 
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -936,14 +939,16 @@ impl AgentTools {
                 if results.iter().all(|r| r.passed) {
                     let record = bus.record_acceptance_pass_and_complete(
                         &args.task_id,
-                        total_duration_ms,
-                        results,
-                        args.summary,
-                        args.changed_files,
-                        args.verification,
-                        args.blockers,
-                        args.questions,
-                        args.risk_points,
+                        AcceptanceRecordInput {
+                            total_duration_ms,
+                            results,
+                            summary: args.summary,
+                            changed_files: args.changed_files,
+                            verification: args.verification,
+                            blockers: args.blockers,
+                            questions: args.questions,
+                            risk_points: args.risk_points,
+                        },
                     )?;
                     return Ok(serde_json::json!({
                         "recorded": true,
@@ -967,14 +972,16 @@ impl AgentTools {
                     .join("\n");
                 let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
                     &args.task_id,
-                    total_duration_ms,
-                    results,
-                    args.summary,
-                    args.changed_files,
-                    args.verification,
-                    args.blockers,
-                    args.questions,
-                    args.risk_points,
+                    AcceptanceRecordInput {
+                        total_duration_ms,
+                        results,
+                        summary: args.summary,
+                        changed_files: args.changed_files,
+                        verification: args.verification,
+                        blockers: args.blockers,
+                        questions: args.questions,
+                        risk_points: args.risk_points,
+                    },
                 )?;
                 if exhausted {
                     return Err(problem(format!(
@@ -990,14 +997,16 @@ impl AgentTools {
         }
         let record = bus.report_task_done(
             &args.task_id,
-            args.status,
-            args.summary,
-            args.changed_files,
-            args.verification,
-            args.blockers,
-            args.questions,
-            args.risk_points,
-            None,
+            ReportSubmission {
+                status: args.status,
+                summary: args.summary,
+                changed_files: args.changed_files,
+                verification: args.verification,
+                blockers: args.blockers,
+                questions: args.questions,
+                risk_points: args.risk_points,
+                acceptance_passed: None,
+            },
         )?;
         Ok(serde_json::json!({
             "recorded": true,
