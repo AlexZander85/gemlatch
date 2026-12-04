@@ -62,6 +62,33 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// Run a one-command diagnostic check of the local gateway, delegate mode, Chrome CDP, and Gemini Web readiness.
+    Doctor(DoctorArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum DoctorCliFormat {
+    Text,
+    Json,
+}
+
+#[derive(Args)]
+pub(super) struct DoctorArgs {
+    /// Local gemlatch gateway port.
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Optional TOML file overriding built-in Gemini Web DOM selectors.
+    #[arg(long)]
+    pub(super) selectors: Option<PathBuf>,
+    /// Output format on stdout.
+    #[arg(long, value_enum, default_value_t = DoctorCliFormat::Text)]
+    pub(super) format: DoctorCliFormat,
+    /// Skip delegate and Chrome CDP checks (verify Mode 1 local gateway only).
+    #[arg(long)]
+    pub(super) skip_cdp: bool,
 }
 
 #[derive(Subcommand)]

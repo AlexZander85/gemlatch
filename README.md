@@ -31,7 +31,7 @@ Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-2
 Download the archive for your platform from [GitHub Releases](https://github.com/DicSeek/gemlatch/releases/latest), extract it, and run:
 
 ```bash
-# Linux / macOS (Windows users can double-click start.bat after extracting)
+# Linux / macOS — auto-creates ./secret.key (0600) on first run; Windows users can double-click start.bat
 ./gemlatch --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key
 ```
 
@@ -39,7 +39,7 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 
 ## Quick Start
 
-1. **Expose the gateway over HTTPS**: start `gemlatch` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the 43-char key in `secret.key`: `https://<your-domain>/mcp/<key>`.
+1. **Expose the gateway over HTTPS**: start `gemlatch` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `./secret.key` (or `.runtime/secret.key` when using Windows `start.bat` / `scripts/start.ps1`): `https://<your-domain>/mcp/<key>`.
 2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
 3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — confirm **8 tools** appear by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, `11` with both).
 4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
@@ -51,7 +51,7 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 Zero browser automation — pure official Streamable HTTP MCP. Exposes **8 sandboxed tools** locked to `--root` (`workspace_snapshot`, `code_outline`, `code_search`, `batch_read`, `git_diff`, `safe_patch` with `create: true`, `scoped_exec`, `rollback_last`), with atomic snapshots and zero-restart `gemlatch workspace set <dir>` switching. Best when you want to chat directly with Gemini Web against a local repo. See [docs/reference.md](docs/reference.md).
 
 ### Subagent Delegation (`--enable-delegate`)
-Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP orchestrator so Claude Code, Cursor, or Antigravity can dispatch multi-file recon/edits in one command while spending `0` host tokens waiting and receiving a `<= 3 KiB` JSON report. All tool calls still use official MCP; CDP never touches credentials and immediately exits with `needs_human` (code `4`) on login, CAPTCHA, or Allow/Deny cards. See [docs/delegate-guide.md](docs/delegate-guide.md).
+Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP orchestrator so Claude Code, Cursor, or Antigravity can dispatch multi-file recon/edits in one command while spending `0` host tokens waiting and receiving a `<= 3 KiB` JSON report. Run `gemlatch doctor` to verify gateway, delegate mode, Chrome CDP, and Gemini Web readiness in one command. All tool calls still use official MCP; CDP never touches credentials and immediately exits with `needs_human` (code `4`) on login, CAPTCHA, or Allow/Deny cards. See [docs/delegate-guide.md](docs/delegate-guide.md).
 
 ## Documentation
 

@@ -123,10 +123,12 @@ if [[ -n "$GEMLATCH_BIN" ]]; then
   BIN_PATH="$GEMLATCH_BIN"
 elif command -v gemlatch >/dev/null 2>&1; then
   BIN_PATH="$(command -v gemlatch)"
+elif [[ -x "$SCRIPT_DIR/../gemlatch" ]]; then
+  BIN_PATH="$SCRIPT_DIR/../gemlatch"
 elif [[ -x "$SCRIPT_DIR/../target/release/gemlatch" ]]; then
   BIN_PATH="$SCRIPT_DIR/../target/release/gemlatch"
 else
-  echo '{"ok":false,"error":"gemlatch_not_found","message":"Cannot locate gemlatch binary via --gemlatch-bin, GEMLATCH_BIN, PATH, or ../target/release/gemlatch"}'
+  echo '{"ok":false,"error":"gemlatch_not_found","message":"Cannot locate gemlatch binary via --gemlatch-bin, GEMLATCH_BIN, PATH, ../gemlatch, or ../target/release/gemlatch"}'
   exit 1
 fi
 

@@ -19,7 +19,7 @@ Download the matching archive from [GitHub Releases](https://github.com/DicSeek/
 | Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 | macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 
-Portable Windows note: `scripts/start.ps1` uses `cloudflared` by default (`winget install Cloudflare.cloudflared` or drop `cloudflared.exe` into the extraction root). If you prefer ngrok, launch `gemlatch` directly and run `ngrok http 127.0.0.1:3006`.
+Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` on Linux/macOS); Windows `start.bat` / `scripts/start.ps1` stores generated runtime files under `.runtime/secret.key`. `scripts/start.ps1` supports `-Tunnel cloudflared` (default), `-Tunnel ngrok`, or `-Tunnel auto` (prefers `ngrok` if installed, else `cloudflared`). Install `ngrok` (`winget install Ngrok.Ngrok && ngrok config add-authtoken <token>`) or `cloudflared` (`winget install Cloudflare.cloudflared`), or drop `ngrok.exe` / `cloudflared.exe` into the extraction root.
 
 ### 2. Build from Source (Optional)
 
@@ -41,15 +41,17 @@ Produces `target/release/gemlatch.exe` (Windows) or `target/release/gemlatch` (L
 Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
 
 ```powershell
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools)
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Delegation mode (10 tools; add -EnableShellExec for 11)
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 if UDP 7844 (QUIC) is blocked or proxy uses fake-IP DNS (bypass argotunnel.com)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, cloudflared)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Use ngrok (add -NgrokDomain <domain> for static URL)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel auto -EnableDelegate # Prefer ngrok if present, else cloudflared; 10 tools
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)
-.\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (invalidates old URL immediately) & restart tunnel
+.\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (keeps previous tunnel provider/domain)
 .\scripts\verify-public.ps1 -FullSmoke                                           # Read-only public endpoint check (never prints secret.key)
+.\gemlatch.exe doctor --port 3006 --cdp-port 9222                                # One-command health check (add --skip-cdp for Mode 1 only)
 ```
 
-On startup, `start.ps1` generates/reuses `.runtime/secret.key`, launches a Cloudflare Quick Tunnel, verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL (`https://<subdomain>.trycloudflare.com/mcp/<43-char-key>`) to `.runtime/current-mcp-url.txt`, and copies it to your clipboard. **Treat the full MCP URL as a password.**
+On startup, `start.ps1` generates/reuses `.runtime/secret.key`, launches the selected tunnel (`cloudflared` or `ngrok`), verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL to `.runtime/current-mcp-url.txt`, and copies it to your clipboard. **Treat the full MCP URL as a password.**
 
 ### 4. Linux / macOS / Manual CLI
 
@@ -59,7 +61,7 @@ On startup, `start.ps1` generates/reuses `.runtime/secret.key`, launches a Cloud
 ./target/release/gemlatch --unrestricted-fs --root /path/to/projects --allowlist ./allowlist.toml
 ```
 
-Keep `--allowlist` outside `--root` (startup fails closed otherwise). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
+Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secret.key` does not exist yet, `gemlatch` auto-creates it on first run with `0600` permissions (omit `--key-file` to default to `secret.key` alongside the binary; Windows `scripts/start.ps1` uses `.runtime/secret.key`). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
 ## Connect in Gemini Web
 

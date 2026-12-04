@@ -99,6 +99,10 @@ function Resolve-GemlatchBinary([string]$Explicit) {
     if ($fromPath) {
         return $fromPath.Source
     }
+    $portable = Join-Path $PSScriptRoot '..\gemlatch.exe'
+    if (Test-Path -LiteralPath $portable) {
+        return (Resolve-Path -LiteralPath $portable).Path
+    }
     $fallback = Join-Path $PSScriptRoot '..\target\release\gemlatch.exe'
     if (Test-Path -LiteralPath $fallback) {
         return (Resolve-Path -LiteralPath $fallback).Path
@@ -108,7 +112,7 @@ function Resolve-GemlatchBinary([string]$Explicit) {
 
 $binPath = Resolve-GemlatchBinary $GemlatchBin
 if (-not $binPath) {
-    Write-ErrorJson 'gemlatch_not_found' 'Cannot locate gemlatch binary via -GemlatchBin, $env:GEMLATCH_BIN, PATH, or ..\target\release\gemlatch.exe.'
+    Write-ErrorJson 'gemlatch_not_found' 'Cannot locate gemlatch binary via -GemlatchBin, $env:GEMLATCH_BIN, PATH, ..\gemlatch.exe, or ..\target\release\gemlatch.exe.'
     exit 1
 }
 

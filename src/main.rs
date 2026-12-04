@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use clap::Parser;
 use gemlatch::delegate::{
-    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, OutputFormat,
-    TaskSubmitOptions, emit_error_json, parse_web_model_candidates, run_delegate,
-    run_delegate_batch, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit,
-    run_workspace_get, run_workspace_set,
+    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
+    DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
+    run_delegate, run_delegate_batch, run_doctor, run_probe_cdp, run_task_cancel, run_task_status,
+    run_task_submit, run_workspace_get, run_workspace_set,
 };
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
@@ -250,6 +250,21 @@ async fn main() {
                 WorkspaceAction::Get { port } => run_workspace_get(port).await,
                 WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
             };
+            std::process::exit(code);
+        }
+        Some(Commands::Doctor(args)) => {
+            let format = match args.format {
+                DoctorCliFormat::Text => DoctorFormat::Text,
+                DoctorCliFormat::Json => DoctorFormat::Json,
+            };
+            let code = run_doctor(DoctorOptions {
+                port: args.port,
+                cdp_port: args.cdp_port,
+                selectors_path: args.selectors,
+                format,
+                skip_cdp: args.skip_cdp,
+            })
+            .await;
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {

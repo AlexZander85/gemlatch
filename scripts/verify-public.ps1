@@ -9,20 +9,30 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $tunnelLog = Join-Path $RuntimeDir 'tunnel.log'
+$urlFile = Join-Path $RuntimeDir 'current-mcp-url.txt'
 $keyFile = Join-Path $RuntimeDir 'secret.key'
 
-if (-not (Test-Path -LiteralPath $tunnelLog -PathType Leaf)) {
-    throw "No tunnel log at $tunnelLog. Run scripts/start.ps1 first, then retry."
+$origin = ''
+if (Test-Path -LiteralPath $urlFile -PathType Leaf) {
+    $savedUrl = [IO.File]::ReadAllText($urlFile).Trim()
+    if ($savedUrl -match '^(https://[^/]+)/mcp/') {
+        $origin = $Matches[1]
+    }
 }
-$stream = [IO.File]::Open($tunnelLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-try {
-    $reader = New-Object IO.StreamReader($stream)
-    try { $log = $reader.ReadToEnd() }
-    finally { $reader.Dispose() }
-} finally { $stream.Dispose() }
+if (-not $origin) {
+    if (-not (Test-Path -LiteralPath $tunnelLog -PathType Leaf)) {
+        throw "No tunnel URL at $urlFile or log at $tunnelLog. Run scripts/start.ps1 first, then retry."
+    }
+    $stream = [IO.File]::Open($tunnelLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = New-Object IO.StreamReader($stream)
+        try { $log = $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
 
-$origin = [regex]::Match($log, 'https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com').Value
-if (-not $origin) { throw "No Quick Tunnel origin found in $tunnelLog. Run scripts/start.ps1 first, then retry." }
+    $origin = [regex]::Match($log, 'https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com').Value
+    if (-not $origin) { throw "No tunnel origin found in $urlFile or $tunnelLog. Run scripts/start.ps1 first, then retry." }
+}
 $key = [IO.File]::ReadAllText($keyFile).TrimEnd([char[]]"`r`n")
 if ($key -cnotmatch '^[A-Za-z0-9_-]{43}$') { throw "$keyFile is invalid" }
 $endpoint = "$origin/mcp/$key"

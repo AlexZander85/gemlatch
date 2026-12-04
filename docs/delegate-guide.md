@@ -7,8 +7,17 @@ GemLatch v0.4 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务�
 ### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```powershell
-# Windows
-chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
+# Windows (PowerShell: auto-locate chrome.exe and expand $env:LOCALAPPDATA)
+$chrome = @(
+  "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+  "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+  "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $chrome) { throw "chrome.exe not found in standard paths; specify its full path manually." }
+& $chrome --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\gemlatch-chrome-profile"
+```
+
+```bash
 # macOS
 open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
 # Linux
@@ -32,6 +41,10 @@ gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file 
 ## 2. 诊断与常用命令
 
 ```powershell
+# 0. 一键全链路体检（网关 + delegate 模式 + Chrome CDP + Gemini 登录与输入框）
+gemlatch doctor --port 3006 --cdp-port 9222
+gemlatch doctor --port 3006 --skip-cdp   # 仅检查模式一本地网关
+
 # 1. 体检 Chrome CDP 连接、Gemini 标签页、登录态与 DOM 选择器
 gemlatch task probe-cdp --cdp-port 9222
 

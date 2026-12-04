@@ -35,11 +35,17 @@ pub(super) struct DelegateSession {
     pub(super) updated_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub(super) struct HealthResponse {
     pub(super) status: String,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) tools: Option<usize>,
     pub(super) delegate: Option<bool>,
     pub(super) root: Option<String>,
+    #[serde(default)]
+    pub(super) fs_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -263,6 +263,7 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 Json(json!({
                     "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "tools": tool_count,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,

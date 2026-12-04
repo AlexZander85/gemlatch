@@ -1295,3 +1295,147 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     assert_eq!(abort_rep["skipped"], 1);
     assert_eq!(abort_rep["items"][1]["status"], "skipped");
 }
+
+#[tokio::test]
+async fn doctor_subcommand_reports_all_states_and_formats() {
+    let gw_ok = GatewayGuard::spawn(true).await;
+    let (cdp_ok, _) =
+        spawn_mock_chrome(gw_ok.port, gw_ok.key.clone(), MockMode::NormalTaskHydrogen).await;
+
+    // 1. All green -> exit 0, JSON ok: true, ui_mode & web_model observed.
+    let ok_out = run_cli(vec![
+        "doctor".into(),
+        "--port".into(),
+        gw_ok.port.to_string(),
+        "--cdp-port".into(),
+        cdp_ok.to_string(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(ok_out.status.code(), Some(0));
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    let input_check = ok_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "gemini_input")
+        .unwrap();
+    assert_eq!(input_check["status"], "pass");
+    assert!(
+        input_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("ui_mode=task")
+    );
+    assert!(
+        input_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("web_model=Hydrogen")
+    );
+
+    // 2. Gateway without --enable-delegate -> gateway pass, delegate_mode fail + hint, exit 1.
+    let gw_no_del = GatewayGuard::spawn(false).await;
+    let no_del_out = run_cli(vec![
+        "doctor".into(),
+        "--port".into(),
+        gw_no_del.port.to_string(),
+        "--cdp-port".into(),
+        cdp_ok.to_string(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(no_del_out.status.code(), Some(1));
+    let no_del_json: Value = serde_json::from_slice(&no_del_out.stdout).unwrap();
+    assert_eq!(no_del_json["ok"], false);
+    let gw_check = no_del_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "gateway")
+        .unwrap();
+    let del_check = no_del_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "delegate_mode")
+        .unwrap();
+    assert_eq!(gw_check["status"], "pass");
+    assert_eq!(del_check["status"], "fail");
+    assert!(
+        del_check["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--enable-delegate")
+    );
+
+    // 3. Unreachable CDP -> fail + Chrome 136 --user-data-dir hint, exit 1.
+    let dead_cdp_port = free_port();
+    let dead_cdp_out = run_cli(vec![
+        "doctor".into(),
+        "--port".into(),
+        gw_ok.port.to_string(),
+        "--cdp-port".into(),
+        dead_cdp_port.to_string(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(dead_cdp_out.status.code(), Some(1));
+    let dead_cdp_json: Value = serde_json::from_slice(&dead_cdp_out.stdout).unwrap();
+    let cdp_check = dead_cdp_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "cdp_connection")
+        .unwrap();
+    assert_eq!(cdp_check["status"], "fail");
+    assert!(
+        cdp_check["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--user-data-dir")
+    );
+
+    // 4. --skip-cdp -> CDP checks skipped, exit 0 (even without --enable-delegate).
+    let skip_out = run_cli(vec![
+        "doctor".into(),
+        "--port".into(),
+        gw_no_del.port.to_string(),
+        "--skip-cdp".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(skip_out.status.code(), Some(0));
+    let skip_json: Value = serde_json::from_slice(&skip_out.stdout).unwrap();
+    assert_eq!(skip_json["ok"], true);
+    assert!(
+        skip_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] != "gateway")
+            .all(|c| c["status"] == "skip")
+    );
+
+    // 5. Text format output includes [PASS], [FAIL], and Hint:.
+    let text_out = run_cli(vec![
+        "doctor".into(),
+        "--port".into(),
+        gw_ok.port.to_string(),
+        "--cdp-port".into(),
+        dead_cdp_port.to_string(),
+        "--format".into(),
+        "text".into(),
+    ])
+    .await;
+    assert_eq!(text_out.status.code(), Some(1));
+    let text_str = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text_str.contains("[PASS] gateway:"));
+    assert!(text_str.contains("[FAIL] cdp_connection:"));
+    assert!(text_str.contains("Hint:"));
+}
