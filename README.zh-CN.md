@@ -60,7 +60,8 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 | [docs/setup.md](docs/setup.md) | 预编译包、源码构建、Windows 脚本、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障 |
 | [docs/reference.md](docs/reference.md) | 双模式架构、11 个内置工具清单、`allowlist.toml` 配置、工具输出规范（`batch_read`/`shell_exec`/`git_diff`/TS 大纲）、安全与合规边界 |
 | [docs/delegate-guide.md](docs/delegate-guide.md) | 子代理 `delegate` 指南、Chrome 136 CDP 配置、`--ui-mode`/`--web-model` 门禁、验收门、交叉审查、批量队列、退出码与 `selectors.toml` |
-| [docs/cdp-findings.md](docs/cdp-findings.md) | Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
+| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
+| [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本发布历史与逐版变更记录 |
 
 ## 开源协议

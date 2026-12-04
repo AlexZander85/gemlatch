@@ -31,7 +31,12 @@ cargo build --release --locked
 
 Produces `target/release/gemlatch.exe` (Windows) or `target/release/gemlatch` (Linux/macOS).
 
-### 3. Windows PowerShell Helper Scripts (`scripts/`)
+### 3. Scripts vs Examples: Which Script Is for What
+
+| Directory | Audience & Role | Files |
+|---|---|---|
+| `scripts/` | **Daily gateway & tunnel operations (Windows)** — run directly by the user | `start.bat`, `start.ps1`, `stop.ps1`, `rotate-key.ps1`, `verify-public.ps1`, `e2e-verify.ps1` |
+| `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `dispatch-delegate.ps1`, `dispatch-delegate.sh`, `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
 
 Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
 

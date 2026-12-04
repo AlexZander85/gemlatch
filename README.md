@@ -60,7 +60,8 @@ Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP o
 | [docs/setup.md](docs/setup.md) | Prebuilt archives, source builds, Windows scripts, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting |
 | [docs/reference.md](docs/reference.md) | Dual-mode architecture, all 11 built-in tools, `allowlist.toml` config, tool specs (`batch_read`/`shell_exec`/`git_diff`/TS outline), security, and compliance |
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Subagent `delegate` workflow, Chrome 136 CDP setup, `--ui-mode`/`--web-model` gates, `--acceptance`, `--cross-review`, batch queues, exit codes, and `selectors.toml` |
-| [docs/cdp-findings.md](docs/cdp-findings.md) | Chrome CDP protocol contract and Gemini Web DOM selector baseline |
+| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline |
+| [examples/README.md](examples/README.md) | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and version-by-version changes |
 
 ## License

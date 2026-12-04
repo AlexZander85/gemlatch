@@ -1,3 +1,5 @@
+> **内部开发参考，非用户文档** (Internal developer reference, not user-facing documentation.)
+
 # Chrome CDP & Gemini Web DOM Reference
 
 > **Status**: Baseline DOM selectors & protocol contract for Chrome CDP (`--remote-debugging-port=9222`). All selectors rely on stable semantic DOM attributes (`role`, `aria-label`, `contenteditable`, Angular custom element tags), are **100% overridable via external TOML** (`--selectors path/to/selectors.toml`), and can be verified on any machine via `gemlatch task probe-cdp --cdp-port 9222`.
