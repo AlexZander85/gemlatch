@@ -40,7 +40,14 @@ try {
             if ($null -eq $record) { continue }
             $process = Get-Process -Id ([int]$record.Id) -ErrorAction SilentlyContinue
             if ($null -eq $process) { continue }
-            $expectedName = if ($property.Name -eq 'Gateway') { 'gemlatch' } else { 'cloudflared' }
+            $expectedName = if ($property.Name -eq 'Gateway') {
+                'gemlatch'
+            } elseif ($record.PSObject.Properties['Provider'] -and ($record.Provider -in @('cloudflared', 'ngrok'))) {
+                [string]$record.Provider
+            } else {
+                $baseName = [IO.Path]::GetFileNameWithoutExtension([string]$record.Executable)
+                if ($baseName -in @('cloudflared', 'ngrok')) { $baseName } else { 'cloudflared' }
+            }
             if ($process.ProcessName -ne $expectedName) { continue }
             if ($process.Path -ine [string]$record.Executable) { continue }
             if ($process.StartTime.ToUniversalTime().Ticks -ne [long]$record.StartTimeUtcTicks) { continue }
@@ -58,6 +65,18 @@ try {
                 $tunnel.CommandLine -match ("(?i)(?:^|\s)--url(?:\s+|=)`"?http://127\.0\.0\.1:$Port/?`"?(?=\s|$)")) {
                 $process = Get-Process -Id $tunnel.ProcessId -ErrorAction SilentlyContinue
                 if ($null -ne $process -and $process.ProcessName -eq 'cloudflared' -and
+                    $process.Path -ieq $tunnel.ExecutablePath -and
+                    [Math]::Abs(($process.StartTime.ToUniversalTime() - $tunnel.CreationDate.ToUniversalTime()).TotalMilliseconds) -lt 1) {
+                    Stop-OwnedProcess $process
+                }
+            }
+        }
+        $ngrokTunnels = @(Get-CimInstance Win32_Process -Filter "Name = 'ngrok.exe'")
+        foreach ($tunnel in $ngrokTunnels) {
+            if ($tunnel.CommandLine -match '(?i)(?:^|\s)http(?:\s|$)' -and
+                $tunnel.CommandLine -match ("(?i)(?:127\.0\.0\.1|localhost):$Port(?:\s|$)")) {
+                $process = Get-Process -Id $tunnel.ProcessId -ErrorAction SilentlyContinue
+                if ($null -ne $process -and $process.ProcessName -eq 'ngrok' -and
                     $process.Path -ieq $tunnel.ExecutablePath -and
                     [Math]::Abs(($process.StartTime.ToUniversalTime() - $tunnel.CreationDate.ToUniversalTime()).TotalMilliseconds) -lt 1) {
                     Stop-OwnedProcess $process

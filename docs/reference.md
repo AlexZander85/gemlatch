@@ -14,7 +14,7 @@ flowchart TD
     GW -->|"report_task_done -> <=3 KiB JSON + exit 0-7, 10-14"| AG
 ```
 
-**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `tools`, `shell_exec`, `delegate`, `fs_mode`, `unrestricted_fs`):
+**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `fs_mode`, `unrestricted_fs`; `gemlatch doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
 - `--enable-shell-exec` (`allow_shell_exec = true`): exposes `shell_exec` (9th tool; unrestricted OS shell, no rollback).
 - `--enable-delegate` (`enable_delegate = true`): exposes local task bus + `get_pending_task` & `report_task_done` (10 tools; 11 with shell).
 - `--unrestricted-fs` (`allow_unrestricted_fs = true`): allows absolute/cross-directory paths across the 8 native tools and `shell_exec` (including cross-directory snapshots/rollback) while keeping `allowlist.toml` and `secret.key` hard-blocked.

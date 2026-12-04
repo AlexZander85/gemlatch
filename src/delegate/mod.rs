@@ -1,5 +1,6 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 mod batch;
+mod doctor;
 mod report;
 mod review;
 mod session;
@@ -13,6 +14,7 @@ pub use batch::{
     BatchTaskItem, StringOrVec, aggregate_batch_exit_code, batch_exit_code_priority,
     run_delegate_batch, serialize_bounded_batch_json,
 };
+pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use session::is_specific_gemini_chat_url;
@@ -205,28 +207,46 @@ pub fn exit_reason_for_status(status: TaskStatus) -> &'static str {
     exit_reason_for_code(exit_code_for_status(status))
 }
 
-pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 {
-    let selectors = match DomSelectors::load_optional(selectors_path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("gemlatch task probe-cdp: {err}");
-            return 1;
-        }
-    };
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CdpTabInfo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CdpProbeResult {
+    pub ok: bool,
+    pub cdp_port: u16,
+    pub page_tabs: usize,
+    pub gemini_tab_found: bool,
+    pub gemini_tab: Option<CdpTabInfo>,
+    pub probe: Option<PageProbe>,
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+pub async fn probe_cdp_status(
+    cdp_port: u16,
+    selectors_path: Option<&Path>,
+) -> Result<CdpProbeResult, String> {
+    let selectors = DomSelectors::load_optional(selectors_path).map_err(|err| err.to_string())?;
     let targets = match list_targets(cdp_port, Duration::from_secs(3)).await {
         Ok(t) => t,
         Err(err) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": false,
-                    "cdp_port": cdp_port,
-                    "error": err.to_string(),
-                    "hint": format!("Start Chrome with: chrome.exe --remote-debugging-port={cdp_port}")
-                }))
-                .unwrap_or_default()
-            );
-            return 1;
+            return Ok(CdpProbeResult {
+                ok: false,
+                cdp_port,
+                page_tabs: 0,
+                gemini_tab_found: false,
+                gemini_tab: None,
+                probe: None,
+                error: Some(err.to_string()),
+                hint: Some(format!(
+                    "Start Chrome with --remote-debugging-port={cdp_port} and a dedicated --user-data-dir (required since Chrome 136)"
+                )),
+            });
         }
     };
     let page_targets: Vec<&CdpTarget> =
@@ -248,20 +268,33 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
             Err(err) => probe_error = Some(err.to_string()),
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": probe_error.is_none(),
-            "cdp_port": cdp_port,
-            "page_tabs": page_targets.len(),
-            "gemini_tab_found": gemini_tab.is_some(),
-            "gemini_tab": gemini_tab.map(|t| json!({"id": t.id, "title": t.title, "url": t.url})),
-            "probe": probe_result,
-            "error": probe_error,
-        }))
-        .unwrap_or_default()
-    );
-    if probe_error.is_none() { 0 } else { 1 }
+    Ok(CdpProbeResult {
+        ok: probe_error.is_none(),
+        cdp_port,
+        page_tabs: page_targets.len(),
+        gemini_tab_found: gemini_tab.is_some(),
+        gemini_tab: gemini_tab.map(|t| CdpTabInfo {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            url: t.url.clone(),
+        }),
+        probe: probe_result,
+        error: probe_error,
+        hint: None,
+    })
+}
+
+pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 {
+    match probe_cdp_status(cdp_port, selectors_path).await {
+        Ok(res) => {
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            if res.ok { 0 } else { 1 }
+        }
+        Err(err) => {
+            eprintln!("gemlatch task probe-cdp: {err}");
+            1
+        }
+    }
 }
 
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {

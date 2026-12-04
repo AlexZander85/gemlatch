@@ -51,7 +51,7 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 零浏览器自动化，100% 官方原生 Streamable HTTP MCP。默认开放 **8 个硬沙箱工具**（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、支持 `create: true` 的 `safe_patch`、`scoped_exec`、`rollback_last`），自带原子快照回滚与 `gemlatch workspace set <dir>` 零重启切项目，适合直接在 Gemini 网页端对话编程。详见 [docs/reference.md](docs/reference.md)。
 
 ### 子代理模式（`--enable-delegate`）
-额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。运行 `gemlatch doctor` 可一键体检网关、delegate 模式、Chrome CDP 与 Gemini 登录/输入框就绪度。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
 ## 文档索引
 

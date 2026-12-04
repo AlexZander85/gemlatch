@@ -8,6 +8,9 @@ param(
     [switch]$RotateKey,
     # For automated diagnostics only; normal interactive use prints the full URL.
     [switch]$RedactUrl,
+    [ValidateSet('cloudflared', 'ngrok', 'auto')]
+    [string]$Tunnel = 'cloudflared',
+    [string]$NgrokDomain = $env:GEMLATCH_NGROK_DOMAIN,
     [ValidateSet('auto', 'http2', 'quic')]
     [string]$TunnelProtocol = 'auto',
     # Keep precheck verification enabled by default; set this only if one
@@ -37,6 +40,7 @@ $stateFile = Join-Path $runtimeDir 'processes.json'
 $lastWorkspaceFile = Join-Path $runtimeDir 'last-workspace.txt'
 $gatewayLog = Join-Path $runtimeDir 'gateway.log'
 $tunnelLog = Join-Path $runtimeDir 'tunnel.log'
+$tunnelStderrLog = Join-Path $runtimeDir 'tunnel.stderr.log'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $mutex = New-Object System.Threading.Mutex($false, 'Local\GemLatchGateway')
 $locked = $false
@@ -46,13 +50,21 @@ $cleanupNeeded = $false
 $state = [ordered]@{ Gateway = $null; Tunnel = $null }
 
 function Save-ProcessState {
-    param([string]$Role, [System.Diagnostics.Process]$Process)
+    param(
+        [string]$Role,
+        [System.Diagnostics.Process]$Process,
+        [string]$Provider = '',
+        [string]$Domain = ''
+    )
     $Process.Refresh()
-    $state[$Role] = [ordered]@{
+    $entry = [ordered]@{
         Id = $Process.Id
         Executable = $Process.Path
         StartTimeUtcTicks = $Process.StartTime.ToUniversalTime().Ticks
     }
+    if (-not [string]::IsNullOrWhiteSpace($Provider)) {$entry['Provider'] = $Provider}
+    if (-not [string]::IsNullOrWhiteSpace($Domain)) {$entry['Domain'] = $Domain}
+    $state[$Role] = $entry
     $temporary = "$stateFile.tmp"
     [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json -Depth 4), $utf8)
     Move-Item -LiteralPath $temporary -Destination $stateFile -Force
@@ -67,15 +79,53 @@ function Get-PrivateKey {
     return $value
 }
 
-function Read-TunnelLog {
-    if (-not (Test-Path -LiteralPath $tunnelLog -PathType Leaf)) { return '' }
-    # Permit the open write handle used by Start-Process log redirection.
-    $stream = [IO.File]::Open($tunnelLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+function Read-LogSafe {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try {
         $reader = New-Object IO.StreamReader($stream)
         try { return $reader.ReadToEnd() }
         finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
+}
+
+function Read-TunnelLog {
+    $outText = Read-LogSafe $tunnelLog
+    $errText = Read-LogSafe $tunnelStderrLog
+    if ([string]::IsNullOrEmpty($errText)) { return $outText }
+    if ([string]::IsNullOrEmpty($outText)) { return $errText }
+    return ($outText + "`n" + $errText)
+}
+
+function Get-TailLines {
+    param([string]$Text, [int]$Count = 12)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $lines = @($Text -split '\r?\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($lines.Count -le $Count) { return ($lines -join "`n") }
+    return (($lines[($lines.Count - $Count)..($lines.Count - 1)]) -join "`n")
+}
+
+function Find-TunnelBinary {
+    param([string]$Name)
+    $portable = Join-Path $repoRoot "$Name.exe"
+    if (Test-Path -LiteralPath $portable -PathType Leaf) { return $portable }
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd) { return $cmd.Source }
+    return $null
+}
+
+function Validate-NgrokDomain {
+    param([string]$Domain)
+    if ([string]::IsNullOrWhiteSpace($Domain)) { return $null }
+    if ($Domain -match '[\s\x00-\x1F\x7F]') { throw 'Invalid -NgrokDomain: whitespace and control characters are not allowed.' }
+    if ($Domain.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+        $hostPart = $Domain.Substring(8)
+        if ([string]::IsNullOrWhiteSpace($hostPart) -or $hostPart -match '[/?#@\\]') { throw "Invalid -NgrokDomain '$Domain': expected 'https://<domain>' without path or query." }
+        return @{ Flag = "--url=$Domain"; Value = $Domain }
+    }
+    if ($Domain -match '[/?#@\\:]') { throw "Invalid -NgrokDomain '$Domain': pass a bare domain (e.g. my-app.ngrok-free.app) or https://<domain>." }
+    return @{ Flag = "--domain=$Domain"; Value = $Domain }
 }
 
 try {
@@ -107,16 +157,31 @@ try {
         throw "Missing allowlist.toml in repository root: $repoAllowlist"
     }
 
-    $cloudflared = Get-Command cloudflared -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $cloudflaredExe = if ($null -ne $cloudflared) { $cloudflared.Source } else { Join-Path $repoRoot 'cloudflared.exe' }
-    if (-not (Test-Path -LiteralPath $cloudflaredExe -PathType Leaf)) {
-        throw ("cloudflared was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
-            "On Windows, install it with: winget install Cloudflare.cloudflared`n" +
-            "Or place cloudflared.exe in the GemLatch root folder and retry.")
+    $ngrokSpec = Validate-NgrokDomain $NgrokDomain
+    $resolvedTunnel = $Tunnel
+    $ngrokExe = Find-TunnelBinary 'ngrok'
+    $cloudflaredExe = Find-TunnelBinary 'cloudflared'
+    if ($resolvedTunnel -eq 'auto') {
+        if ($null -ne $ngrokExe) { $resolvedTunnel = 'ngrok' }
+        elseif ($null -ne $cloudflaredExe) { $resolvedTunnel = 'cloudflared' }
+        else { throw "Neither ngrok nor cloudflared was found in PATH or $repoRoot. Install ngrok (winget install Ngrok.Ngrok) or cloudflared (winget install Cloudflare.cloudflared)." }
     }
-    if ((Test-Path "$env:USERPROFILE\.cloudflared\config.yml") -or
-        (Test-Path "$env:USERPROFILE\.cloudflared\config.yaml")) {
-        throw 'Quick Tunnel conflicts with a user .cloudflared/config.yml or config.yaml. Do not delete it; use a Named Tunnel or move it explicitly.'
+    if ($resolvedTunnel -eq 'ngrok') {
+        if ($null -eq $ngrokExe) {
+            throw ("ngrok was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
+                "Install it with: winget install Ngrok.Ngrok`n" +
+                "Then configure your token: ngrok config add-authtoken <your-token>`n" +
+                "Or place ngrok.exe in the GemLatch root folder and retry.")
+        }
+    } else {
+        if ($null -eq $cloudflaredExe) {
+            throw ("cloudflared was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
+                "On Windows, install it with: winget install Cloudflare.cloudflared`n" +
+                "Or place cloudflared.exe in the GemLatch root folder and retry.")
+        }
+        if ((Test-Path "$env:USERPROFILE\.cloudflared\config.yml") -or (Test-Path "$env:USERPROFILE\.cloudflared\config.yaml")) {
+            throw 'Quick Tunnel conflicts with a user .cloudflared/config.yml or config.yaml. Do not delete it; use a Named Tunnel or move it explicitly.'
+        }
     }
 
     New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
@@ -171,56 +236,80 @@ try {
     if ($RotateKey -and $null -ne $previousKey -and $key -ceq $previousKey) { throw 'Key rotation did not change the key.' }
     Write-Host "Gateway ready on 127.0.0.1:$Port (PID $($gatewayProcess.Id))." -ForegroundColor Green
 
-    $tunnelProcess = Start-Process -FilePath $cloudflaredExe `
-        -ArgumentList @('tunnel', '--url', "http://127.0.0.1:$Port", '--no-autoupdate', '--protocol', $TunnelProtocol) `
-        -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardError $tunnelLog `
-        -RedirectStandardOutput (Join-Path $runtimeDir 'tunnel.stdout.log') -PassThru
-    Save-ProcessState 'Tunnel' $tunnelProcess
-
-    $timer.Restart()
     $origin = $null
-    while ($timer.Elapsed.TotalSeconds -lt 15) {
-        if ($gatewayProcess.HasExited) { throw "Gateway stopped while starting the tunnel. See $gatewayLog" }
-        if ($tunnelProcess.HasExited) { throw "cloudflared exited early. See $tunnelLog" }
-        if (Test-Path -LiteralPath $tunnelLog) {
-            $text = Read-TunnelLog
-            if ($text -match 'status 429') {
-                throw 'Cloudflare refused to provision a Quick Tunnel (HTTP 429 rate limit). Wait before retrying; repeated restarts consume the quota. No usable URL was saved.'
+    if ($resolvedTunnel -eq 'ngrok') {
+        $existingApi = $null
+        try { $existingApi = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 1 -Proxy $null } catch { }
+        if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1 -Tunnel ngrok.' }
+        $ngrokArgs = @('http', "127.0.0.1:$Port", '--log=stdout', '--log-format=logfmt')
+        if ($null -ne $ngrokSpec) { $ngrokArgs += $ngrokSpec.Flag }
+        $domainVal = if ($null -ne $ngrokSpec) { $ngrokSpec.Value } else { '' }
+        $tunnelProcess = Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError $tunnelStderrLog -PassThru
+        Save-ProcessState 'Tunnel' $tunnelProcess 'ngrok' $domainVal
+        $timer.Restart()
+        while ($timer.Elapsed.TotalSeconds -lt 15) {
+            if ($gatewayProcess.HasExited) { throw "Gateway stopped while starting ngrok. See $gatewayLog" }
+            if ($tunnelProcess.HasExited) {
+                $tail = Get-TailLines (Read-TunnelLog)
+                $hint = ''
+                if ($tail -match 'ERR_NGROK_4018|authtoken') { $hint = ' Run: ngrok config add-authtoken <your-token>.' }
+                elseif ($tail -match 'ERR_NGROK_3200|ERR_NGROK_15013|domain') { $hint = ' Verify -NgrokDomain in your ngrok dashboard.' }
+                elseif ($tail -match '4040|address already in use') { $hint = ' Port 4040 is in use by another ngrok process.' }
+                throw "ngrok exited early.$hint`nTunnel log tail:`n$tail"
             }
-            $match = [regex]::Match($text, 'https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com\b')
-            if ($match.Success) { $origin = $match.Value; break }
+            try {
+                $resp = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 2 -Proxy $null
+                if ($null -ne $resp -and $null -ne $resp.tunnels) {
+                    $hit = @($resp.tunnels | Where-Object {
+                        $_.proto -eq 'https' -and [string]$_.public_url -match '^https://' -and
+                        ($null -eq $_.config -or [string]::IsNullOrWhiteSpace([string]$_.config.addr) -or [string]$_.config.addr -match "(?:127\.0\.0\.1|localhost):$Port/?$")
+                    })
+                    if ($hit.Count -gt 0) { $origin = ([string]$hit[0].public_url).TrimEnd('/'); break }
+                }
+            } catch { }
+            Start-Sleep -Milliseconds 200
         }
-        Start-Sleep -Milliseconds 150
-    }
-    if ([string]::IsNullOrWhiteSpace($origin)) { throw "No Quick Tunnel URL was allocated within 15 seconds. See $tunnelLog" }
-    $gatewayProcess.Refresh()
-    $tunnelProcess.Refresh()
-    if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before startup completed.' }
-
-    # Wait separately for edge registration before probing HTTPS.
-    $timer.Restart()
-    $connected = $false
-    $precheckHardFail = $false
-    while ($timer.Elapsed.TotalSeconds -lt 30) {
-        if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) {
-            throw 'A gateway/tunnel process exited before edge registration. See .runtime/tunnel.log and .runtime/gateway.log.'
+        if ([string]::IsNullOrWhiteSpace($origin)) {
+            $tail = Get-TailLines (Read-TunnelLog)
+            throw "ngrok did not expose an HTTPS tunnel on 127.0.0.1:4040/api/tunnels within 15 seconds.`nTunnel log tail:`n$tail"
         }
-        $text = Read-TunnelLog
-        if ($text -match 'precheck complete hard_fail=true') { $precheckHardFail = $true }
-        if ($text -match 'Registered tunnel connection') { $connected = $true; break }
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $connected) {
-        throw "Cloudflare edge did not register within 30 seconds (protocol=$TunnelProtocol). Check outbound port 7844 and $tunnelLog. No usable URL was saved."
-    }
-    if ($precheckHardFail) {
-        if (-not $AllowPartialPrecheck) {
-            throw 'Cloudflare precheck reported hard_fail and partial-precheck override is off. No usable URL was saved. See .runtime/tunnel.log.'
+        $gatewayProcess.Refresh(); $tunnelProcess.Refresh()
+        if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before startup completed.' }
+        Write-Host "ngrok tunnel ready ($origin)." -ForegroundColor Green
+    } else {
+        $tunnelProcess = Start-Process -FilePath $cloudflaredExe -ArgumentList @('tunnel', '--url', "http://127.0.0.1:$Port", '--no-autoupdate', '--protocol', $TunnelProtocol) -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardError $tunnelLog -RedirectStandardOutput (Join-Path $runtimeDir 'tunnel.stdout.log') -PassThru
+        Save-ProcessState 'Tunnel' $tunnelProcess 'cloudflared'
+        $timer.Restart()
+        while ($timer.Elapsed.TotalSeconds -lt 15) {
+            if ($gatewayProcess.HasExited) { throw "Gateway stopped while starting the tunnel. See $gatewayLog" }
+            if ($tunnelProcess.HasExited) { throw "cloudflared exited early. See $tunnelLog" }
+            if (Test-Path -LiteralPath $tunnelLog) {
+                $text = Read-TunnelLog
+                if ($text -match 'status 429') { throw 'Cloudflare refused to provision a Quick Tunnel (HTTP 429 rate limit). Wait before retrying; repeated restarts consume the quota. No usable URL was saved.' }
+                $match = [regex]::Match($text, 'https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com\b')
+                if ($match.Success) { $origin = $match.Value; break }
+            }
+            Start-Sleep -Milliseconds 150
         }
-        Write-Warning 'Cloudflare precheck reported hard_fail for a region, but an edge connection registered; verifying public HTTPS next.'
+        if ([string]::IsNullOrWhiteSpace($origin)) { throw "No Quick Tunnel URL was allocated within 15 seconds. See $tunnelLog" }
+        $gatewayProcess.Refresh(); $tunnelProcess.Refresh()
+        if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before startup completed.' }
+        $timer.Restart(); $connected = $false; $precheckHardFail = $false
+        while ($timer.Elapsed.TotalSeconds -lt 30) {
+            if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before edge registration. See .runtime/tunnel.log and .runtime/gateway.log.' }
+            $text = Read-TunnelLog
+            if ($text -match 'precheck complete hard_fail=true') { $precheckHardFail = $true }
+            if ($text -match 'Registered tunnel connection') { $connected = $true; break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $connected) { throw "Cloudflare edge did not register within 30 seconds (protocol=$TunnelProtocol). Check outbound port 7844 and $tunnelLog. No usable URL was saved." }
+        if ($precheckHardFail) {
+            if (-not $AllowPartialPrecheck) { throw 'Cloudflare precheck reported hard_fail and partial-precheck override is off. No usable URL was saved. See .runtime/tunnel.log.' }
+            Write-Warning 'Cloudflare precheck reported hard_fail for a region, but an edge connection registered; verifying public HTTPS next.'
+        }
+        Write-Host "Cloudflare edge connection registered (protocol=$TunnelProtocol)." -ForegroundColor Green
     }
-    Write-Host "Cloudflare edge connection registered (protocol=$TunnelProtocol)." -ForegroundColor Green
-
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     # Probe the actual HTTPS MCP endpoint without logging its secret.
     $endpoint = "$origin/mcp/$key"
     $initialize = @{
@@ -265,8 +354,8 @@ try {
     } catch {
         Write-Warning "Clipboard unavailable. The complete endpoint is saved in $urlFile."
     }
-    Write-Host "cloudflared PID: $($tunnelProcess.Id). Edge registration and public HTTPS MCP handshake verified."
-    Write-Host 'Quick Tunnel URLs change after restart; use a Cloudflare Named Tunnel with your own domain for a fixed URL.'
+    Write-Host "$resolvedTunnel PID: $($tunnelProcess.Id). Public HTTPS MCP handshake verified."
+    if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: pass -NgrokDomain <your-static-domain> (or $env:GEMLATCH_NGROK_DOMAIN) for a fixed URL.' }
 } catch {
     if ($cleanupNeeded) {
         foreach ($child in @($tunnelProcess, $gatewayProcess)) {

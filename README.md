@@ -51,7 +51,7 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 Zero browser automation — pure official Streamable HTTP MCP. Exposes **8 sandboxed tools** locked to `--root` (`workspace_snapshot`, `code_outline`, `code_search`, `batch_read`, `git_diff`, `safe_patch` with `create: true`, `scoped_exec`, `rollback_last`), with atomic snapshots and zero-restart `gemlatch workspace set <dir>` switching. Best when you want to chat directly with Gemini Web against a local repo. See [docs/reference.md](docs/reference.md).
 
 ### Subagent Delegation (`--enable-delegate`)
-Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP orchestrator so Claude Code, Cursor, or Antigravity can dispatch multi-file recon/edits in one command while spending `0` host tokens waiting and receiving a `<= 3 KiB` JSON report. All tool calls still use official MCP; CDP never touches credentials and immediately exits with `needs_human` (code `4`) on login, CAPTCHA, or Allow/Deny cards. See [docs/delegate-guide.md](docs/delegate-guide.md).
+Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP orchestrator so Claude Code, Cursor, or Antigravity can dispatch multi-file recon/edits in one command while spending `0` host tokens waiting and receiving a `<= 3 KiB` JSON report. Run `gemlatch doctor` to verify gateway, delegate mode, Chrome CDP, and Gemini Web readiness in one command. All tool calls still use official MCP; CDP never touches credentials and immediately exits with `needs_human` (code `4`) on login, CAPTCHA, or Allow/Deny cards. See [docs/delegate-guide.md](docs/delegate-guide.md).
 
 ## Documentation
 
