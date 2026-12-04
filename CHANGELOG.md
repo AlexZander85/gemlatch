@@ -1,5 +1,17 @@
 # Changelog / 更新说明
 
+## 0.5.0 (2026-12-04)
+
+### ✨ 开发者体验升级：`gemlatch doctor`、`-Tunnel ngrok` 与首跑防坑修复
+
+- **新增一键诊断子命令 `gemlatch doctor`**：串联检查本地网关可达性（`GET /health` 新增 `version` 字段）、`enable_delegate` 开关、Chrome 136+ 独立 profile CDP 9222 连接、Gemini 标签页、登录态与输入框就绪状态（附当前 `ui_mode` / `web_model`）；支持 `--format text|json` 与 `--skip-cdp`（仅检查模式一网关），并对每一项失败给出具体可执行的修复 `Hint`。
+- **Windows 一键脚本原生支持 `ngrok` 隧道**：`scripts/start.ps1` 新增 `-Tunnel cloudflared|ngrok|auto`（默认保持 `cloudflared` 向后兼容，`-Tunnel auto` 优先使用 `ngrok`）与可选 `-NgrokDomain`（及 `$env:GEMLATCH_NGROK_DOMAIN` 静态域名与注入校验），绕过系统代理轮询 `127.0.0.1:4040/api/tunnels` 获取公网 HTTPS 地址并检测 4040 端口冲突；`scripts/stop.ps1`、`scripts/rotate-key.ps1`（轮换密钥自动沿用上次隧道类型与域名）及 `scripts/verify-public.ps1` 同步支持双隧道并持久化 `Provider`/`Domain`。
+- **修复新用户首跑必踩坑与文档对齐**：
+  - `examples/dispatch-delegate.ps1` 与 `examples/dispatch-delegate.sh` 新增便携 Release 解压根目录 `../gemlatch(.exe)` 查找（位于 `PATH` 之后、`../target/release/gemlatch(.exe)` 之前），下载预编译包即可直接运行派单脚本。
+  - 修正 `docs/delegate-guide.md` 中 Windows PowerShell 启动 Chrome 136 远程调试命令（自动定位 `chrome.exe` 常见安装路径、空值保护并正确展开 `$env:LOCALAPPDATA`）。
+  - 对齐 `README.md`、`README.zh-CN.md` 与 `docs/setup.md` 中的密钥路径说明：明确手动 CLI `--key-file ./secret.key` 首次启动自动生成（Unix `0600` 权限），Windows `start.bat` / `scripts/start.ps1` 存放于 `.runtime/secret.key`。
+- **测试补全**：新增 `gemlatch doctor` 单元测试与 `tests/delegate_e2e.rs` 全状态/双格式端到端测试。
+
 ## 0.4.2 (2026-12-04)
 
 ### ✨ 新建文件支持、安全加固、构建溯源与工程整理
