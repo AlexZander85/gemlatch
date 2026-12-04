@@ -99,6 +99,17 @@ fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
         old_str: old_str.into(),
         new_str: new_str.into(),
         expect: None,
+        create: false,
+    }
+}
+
+fn create_patch(path: &str, new_str: &str) -> PatchEdit {
+    PatchEdit {
+        path: path.into(),
+        old_str: String::new(),
+        new_str: new_str.into(),
+        expect: None,
+        create: true,
     }
 }
 
@@ -1045,4 +1056,211 @@ async fn wait_started(temp: &Workspace) {
     })
     .await
     .expect("native child did not start");
+}
+
+#[tokio::test]
+async fn safe_patch_creates_nested_and_empty_files_with_verify_and_rollback() {
+    let (temp, tools) = workspace();
+    let original = b"pub fn answer() -> u8 {\n    1\n}\n";
+    crate_fixture(&temp, original);
+
+    let result = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![
+                    create_patch("src/nested/extra.rs", "pub fn bonus() -> u8 {\n    2\n}\n"),
+                    patch("src/nested/extra.rs", "2", "41"),
+                    create_patch("docs/empty/placeholder.txt", ""),
+                    patch(
+                        "src/lib.rs",
+                        "pub fn answer() -> u8 {\n    1\n}",
+                        "#[path = \"nested/extra.rs\"]\npub mod extra;\npub fn answer() -> u8 {\n    extra::bonus() + 1\n}",
+                    ),
+                ],
+                verify: Some("cargo_check".into()),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(result.starts_with("[SNAPSHOT]"), "{result}");
+    assert!(result.contains("--- /dev/null"), "{result}");
+    assert!(result.contains("+++ b/src/nested/extra.rs"), "{result}");
+    assert!(result.contains("--- a/src/lib.rs"), "{result}");
+    assert!(result.contains("[VERIFY RESULT] cargo_check"), "{result}");
+    assert!(result.contains("status: Pass;"), "{result}");
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/nested/extra.rs")).unwrap(),
+        "pub fn bonus() -> u8 {\n    41\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("docs/empty/placeholder.txt")).unwrap(),
+        ""
+    );
+
+    let snapshot_id = result
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("[SNAPSHOT] ");
+    let manifest = fs::read_to_string(
+        temp.path()
+            .join(format!(".mcp-trash/{snapshot_id}/manifest.json")),
+    )
+    .unwrap();
+    assert!(manifest.contains("\"existed\": false"), "{manifest}");
+    assert!(manifest.contains("\"existed\": true"), "{manifest}");
+
+    let restored = tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(
+        restored.contains(&format!("[RESTORED] {snapshot_id}")),
+        "{restored}"
+    );
+    assert!(!temp.path().join("src/nested/extra.rs").exists());
+    assert!(!temp.path().join("docs/empty/placeholder.txt").exists());
+    assert_eq!(fs::read(temp.path().join("src/lib.rs")).unwrap(), original);
+}
+
+#[tokio::test]
+async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
+    let (temp, tools) = workspace();
+    fs::write(temp.path().join("existing.txt"), "keep\n").unwrap();
+    fs::create_dir_all(temp.path().join("existing_dir")).unwrap();
+
+    // Existing file must be rejected without modifying it.
+    let err = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![create_patch("existing.txt", "overwrite\n")],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.starts_with("[ERROR]"), "{err}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("existing.txt")).unwrap(),
+        "keep\n"
+    );
+
+    // Existing directory must be rejected.
+    let err = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![create_patch("existing_dir", "nope\n")],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.starts_with("[ERROR]"), "{err}");
+    assert!(temp.path().join("existing_dir").is_dir());
+
+    // Non-empty old_str and Some(expect) must be rejected.
+    let err = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "brand_new.txt".into(),
+                    old_str: "non-empty".into(),
+                    new_str: "hi\n".into(),
+                    expect: None,
+                    create: true,
+                }],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.starts_with("[ERROR]"), "{err}");
+    assert!(!temp.path().join("brand_new.txt").exists());
+
+    let err = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "brand_new.txt".into(),
+                    old_str: String::new(),
+                    new_str: "hi\n".into(),
+                    expect: Some(1),
+                    create: true,
+                }],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.starts_with("[ERROR]"), "{err}");
+    assert!(!temp.path().join("brand_new.txt").exists());
+
+    // Duplicate create=true in the same batch must be rejected.
+    let err = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![
+                    create_patch("dup_create.txt", "first\n"),
+                    create_patch("dup_create.txt", "second\n"),
+                ],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.contains("file already staged for creation"), "{err}");
+    assert!(!temp.path().join("dup_create.txt").exists());
+
+    // Reserved/outside/protected paths must be rejected.
+    let allowlist = allowlist_path(&temp).display().to_string();
+    let secret = temp._temp.path().join("secret.key");
+    fs::write(&secret, "top-secret").unwrap();
+    let secret_str = secret.display().to_string();
+    for bad_path in [
+        ".git/new_file",
+        ".mcp-trash/new_file",
+        "target/new_file",
+        "node_modules/new_file",
+        "../outside_new.rs",
+        &allowlist,
+        &secret_str,
+    ] {
+        let err = tools
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![create_patch(bad_path, "nope\n")],
+                    verify: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(err.starts_with("[ERROR]"), "{bad_path}: {err}");
+    }
+    assert!(!temp._temp.path().join("outside_new.rs").exists());
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "top-secret");
+}
+
+#[tokio::test]
+async fn failed_ledger_commit_compensates_created_and_modified_files() {
+    let (temp, tools) = workspace();
+    fs::write(temp.path().join("a.rs"), "a-old\n").unwrap();
+    // Deliberately make atomic state-file persist fail AFTER both file writes.
+    fs::create_dir_all(temp.path().join(".mcp-trash/state.json")).unwrap();
+    let result = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![
+                    create_patch("nested/created.rs", "pub fn created() {}\n"),
+                    patch("a.rs", "old", "new"),
+                ],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.contains("all applied writes restored"), "{result}");
+    assert!(!temp.path().join("nested/created.rs").exists());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("a.rs")).unwrap(),
+        "a-old\n"
+    );
 }

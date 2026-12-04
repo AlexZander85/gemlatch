@@ -104,7 +104,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<SafePatchArgs>(
                 "safe_patch",
-                "Apply exact-match edits with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
+                "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
                 false,
             ),
             definition::<ScopedExecArgs>(
@@ -119,7 +119,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<RollbackLastArgs>(
                 "rollback_last",
-                "Restore the most recent recovery snapshot or a specified snapshot_id. The previous compiler check becomes stale.",
+                "Restore the most recent recovery snapshot or a specified snapshot_id, restoring modified files' contents and permissions and removing files created by that patch. The previous compiler check becomes stale.",
                 false,
             ),
         ]
@@ -550,6 +550,9 @@ pub struct PatchEdit {
     pub old_str: String,
     pub new_str: String,
     pub expect: Option<usize>,
+    /// Set to true to create a brand-new file (requires empty `old_str`, omitted `expect`, and a non-existent target path).
+    #[serde(default)]
+    pub create: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1446,10 +1449,50 @@ impl AgentTools {
             if cancel.is_cancelled() {
                 return Err(problem("patch cancelled; no files changed"));
             }
+            if edit.create {
+                if !edit.old_str.is_empty() {
+                    return Err(problem("create=true requires empty old_str"));
+                }
+                if edit.expect.is_some() {
+                    return Err(problem("expect cannot be combined with create=true"));
+                }
+                if edit.new_str.len() as u64 > MAX_FILE_BYTES {
+                    return Err(problem(
+                        "patched file exceeds 8MiB safety limit; no files changed",
+                    ));
+                }
+                let path = self.resolve_path_for_create(&edit.path)?;
+                let relative = self.relative(&path);
+                if indices.contains_key(&path) {
+                    return Err(problem(format!(
+                        "{relative}: file already staged for creation"
+                    )));
+                }
+                let index = files.len();
+                files.push(PreparedFile {
+                    path: path.clone(),
+                    relative,
+                    original: String::new(),
+                    updated: edit.new_str,
+                    permissions: None,
+                    existed: false,
+                });
+                indices.insert(path, index);
+                continue;
+            }
             if edit.old_str.is_empty() {
                 return Err(problem("old_str must not be empty"));
             }
-            let path = self.resolve_path(&edit.path)?;
+            let path = {
+                let unrestricted = self.sandbox.is_unrestricted();
+                reject_reserved_with_mode(Path::new(&edit.path), unrestricted)?;
+                let candidate = self.sandbox.resolve_for_write(&edit.path)?;
+                if indices.contains_key(&candidate) {
+                    candidate
+                } else {
+                    self.resolve_path(&edit.path)?
+                }
+            };
             let index = match indices.get(&path).copied() {
                 Some(index) => index,
                 None => {
@@ -1461,7 +1504,8 @@ impl AgentTools {
                         relative: self.relative(&path),
                         updated: original.clone(),
                         original,
-                        permissions,
+                        permissions: Some(permissions),
+                        existed: true,
                     });
                     indices.insert(path, index);
                     index
@@ -1506,7 +1550,7 @@ impl AgentTools {
                 ));
             }
         }
-        files.retain(|file| file.original != file.updated);
+        files.retain(|file| !file.existed || file.original != file.updated);
         if files.is_empty() {
             return Ok((None, String::new()));
         }
@@ -1525,7 +1569,23 @@ impl AgentTools {
         let snapshot_id = self.snapshots.create_snapshot(&paths)?;
         let mut staged = Vec::with_capacity(files.len());
         for file in &files {
-            staged.push(stage_text(&file.path, &file.updated, &file.permissions)?);
+            if !file.existed {
+                let parent = file.path.parent().ok_or_else(|| {
+                    problem(format!("missing parent directory for {}", file.relative))
+                })?;
+                fs::create_dir_all(parent)?;
+                if self.sandbox.resolve_for_write(&file.path)? != file.path {
+                    return Err(problem(format!(
+                        "{} parent changed to unsafe path during staging",
+                        file.relative
+                    )));
+                }
+            }
+            staged.push(stage_text(
+                &file.path,
+                &file.updated,
+                file.permissions.as_ref(),
+            )?);
         }
         ensure_unchanged(&self.sandbox, &files)?;
         if cancel.is_cancelled() {
@@ -1536,28 +1596,52 @@ impl AgentTools {
         let records = files
             .iter()
             .map(|file| {
-                let diff = TextDiff::from_lines(&file.original, &file.updated)
+                let (old_text, old_header) = if file.existed {
+                    (file.original.as_str(), format!("a/{}", file.relative))
+                } else {
+                    ("", "/dev/null".to_owned())
+                };
+                let diff = TextDiff::from_lines(old_text, &file.updated)
                     .unified_diff()
                     .context_radius(3)
-                    .header(
-                        &format!("a/{}", file.relative),
-                        &format!("b/{}", file.relative),
-                    )
+                    .header(&old_header, &format!("b/{}", file.relative))
                     .to_string();
                 (file.relative.clone(), diff)
             })
             .collect::<Vec<_>>();
         for (index, (file, temporary)) in files.iter().zip(staged).enumerate() {
             let write_result = (|| -> ToolResult<()> {
-                if self.sandbox.resolve_existing(&file.path)? != file.path
-                    || fs::read(&file.path)? != file.original.as_bytes()
-                {
-                    return Err(problem(format!(
-                        "{} changed externally during commit",
-                        file.relative
-                    )));
+                if file.existed {
+                    if self.sandbox.resolve_existing(&file.path)? != file.path
+                        || fs::read(&file.path)? != file.original.as_bytes()
+                    {
+                        return Err(problem(format!(
+                            "{} changed externally during commit",
+                            file.relative
+                        )));
+                    }
+                    temporary.persist(&file.path).map_err(|error| error.error)?;
+                } else {
+                    if self.sandbox.resolve_for_write(&file.path)? != file.path {
+                        return Err(problem(format!(
+                            "{} changed externally during commit",
+                            file.relative
+                        )));
+                    }
+                    match fs::symlink_metadata(&file.path) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Ok(_) => {
+                            return Err(problem(format!(
+                                "{} created externally during commit",
+                                file.relative
+                            )));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    temporary
+                        .persist_noclobber(&file.path)
+                        .map_err(|error| error.error)?;
                 }
-                temporary.persist(&file.path).map_err(|error| error.error)?;
                 Ok(())
             })();
             if let Err(error) = write_result {
@@ -1722,6 +1806,25 @@ impl AgentTools {
             reject_external_reserved(&resolved)?;
         }
         Ok(resolved)
+    }
+
+    fn resolve_path_for_create(&self, input: &str) -> ToolResult<PathBuf> {
+        let unrestricted = self.sandbox.is_unrestricted();
+        reject_reserved_with_mode(Path::new(input), unrestricted)?;
+        let resolved = self.sandbox.resolve_for_write(input)?;
+        if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
+            reject_reserved_with_mode(rel, unrestricted)?;
+        } else {
+            reject_external_reserved(&resolved)?;
+        }
+        match fs::symlink_metadata(&resolved) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(resolved),
+            Ok(_) => Err(problem(format!(
+                "cannot create {}: path already exists",
+                self.relative(&resolved)
+            ))),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -2044,30 +2147,56 @@ struct PreparedFile {
     relative: String,
     original: String,
     updated: String,
-    permissions: Permissions,
+    permissions: Option<Permissions>,
+    existed: bool,
 }
 
 fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult<()> {
     for file in files {
-        if sandbox.resolve_existing(&file.path)? != file.path
-            || fs::read(&file.path)? != file.original.as_bytes()
-        {
-            return Err(problem(format!(
-                "{} changed externally; no files changed",
-                file.relative
-            )));
+        if file.existed {
+            if sandbox.resolve_existing(&file.path)? != file.path
+                || fs::read(&file.path)? != file.original.as_bytes()
+            {
+                return Err(problem(format!(
+                    "{} changed externally; no files changed",
+                    file.relative
+                )));
+            }
+        } else {
+            if sandbox.resolve_for_write(&file.path)? != file.path {
+                return Err(problem(format!(
+                    "{} changed externally; no files changed",
+                    file.relative
+                )));
+            }
+            match fs::symlink_metadata(&file.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(problem(format!(
+                        "{} created externally; no files changed",
+                        file.relative
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())
 }
 
-fn stage_text(path: &Path, text: &str, permissions: &Permissions) -> io::Result<NamedTempFile> {
+fn stage_text(
+    path: &Path,
+    text: &str,
+    permissions: Option<&Permissions>,
+) -> io::Result<NamedTempFile> {
     let mut temporary = NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| io::Error::other("missing file parent"))?,
     )?;
     temporary.write_all(text.as_bytes())?;
-    temporary.as_file().set_permissions(permissions.clone())?;
+    if let Some(permissions) = permissions {
+        temporary.as_file().set_permissions(permissions.clone())?;
+    }
     temporary.as_file().sync_all()?;
     Ok(temporary)
 }
@@ -2075,11 +2204,19 @@ fn stage_text(path: &Path, text: &str, permissions: &Permissions) -> io::Result<
 fn compensate(files: &[PreparedFile], snapshot_id: &str, cause: ToolError) -> ToolError {
     let mut failures = Vec::new();
     for file in files.iter().rev() {
-        let result = stage_text(&file.path, &file.original, &file.permissions).and_then(|temp| {
-            temp.persist(&file.path)
-                .map(|_| ())
-                .map_err(|error| error.error)
-        });
+        let result = if file.existed {
+            stage_text(&file.path, &file.original, file.permissions.as_ref()).and_then(|temp| {
+                temp.persist(&file.path)
+                    .map(|_| ())
+                    .map_err(|error| error.error)
+            })
+        } else {
+            match fs::remove_file(&file.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
         if let Err(error) = result {
             failures.push(format!("{}: {error}", file.relative));
         }
