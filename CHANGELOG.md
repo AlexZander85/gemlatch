@@ -1,5 +1,14 @@
 # Changelog / 更新说明
 
+## 0.4.2 (2026-12-04)
+
+### ✨ 新建文件支持、安全加固、构建溯源与工程整理
+
+- **默认安全模式支持新建文件（`safe_patch` `create: true`）**：`safe_patch` 新增显式 `create: true` 语义，支持在默认沙箱模式下安全创建新文件（自动补建父目录、严格校验沙箱与受保护路径），并完整纳入原子快照与 `rollback_last` 回滚链路。
+- **安全边界与权限加固**：快照回滚保留原始文件权限；收紧 Python allowlist 与命令/shell 校验；补齐 MCP HTTP 请求体上限、鉴权恒定时间校验及 Windows junction/symlink 越界防护测试。
+- **文本哨兵收紧与核心模块拆分**：`GEMLATCH_DONE:` 文本哨兵默认不采信，仅在显式开启 `--allow-text-sentinel`、`task_id` 匹配且未配置服务端 `--acceptance` 门时作为兜底；将 `src/delegate`、`src/tools`、`src/typescript`、`src/main` 机械拆分为模块化子目录，消除 clippy `too_many_arguments` 与 Linux 平台测试编译告警。
+- **CI 矩阵、SLSA 构建溯源与文档重构**：CI 新增 `macos-latest` 与独立 `fmt & clippy` 任务；GitHub Release 新增 `actions/attest-build-provenance@v2` 构建溯源证明；精简中英文 `README` 并拆分 `docs/setup.md`、`docs/reference.md`、`docs/internal/cdp-findings.md` 与 `examples/README.md`，同步补齐 Chrome 136+ 独立 `--user-data-dir` 说明。
+
 ## 0.4.1 (2026-12-03)
 
 ### 🐛 关键缺陷修复与跨平台加固
