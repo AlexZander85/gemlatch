@@ -351,7 +351,7 @@ impl AgentTools {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        let shell = args.shell.unwrap_or_default();
+        let shell = args.shell.unwrap_or_else(Shell::platform_default);
         let shell_name = match shell {
             Shell::PowerShell => "powershell",
             Shell::Cmd => "cmd",
