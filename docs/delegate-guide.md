@@ -4,13 +4,18 @@ GemLatch v0.4 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务�
 
 ## 1. 启动前提
 
-### 1.1 以远程调试端口启动日常 Chrome（仅回环 `127.0.0.1`）
+### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```powershell
-chrome.exe --remote-debugging-port=9222
+# Windows
+chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
+# macOS
+open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+# Linux
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
 ```
 
-> **安全提示**：`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。GemLatch 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
+> **Chrome 136+ 与安全提示**：自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`，因此必须配合独立 `--user-data-dir=<path>`，首次需在该独立 profile 中登录一次 Gemini。`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。GemLatch 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
 
 ### 1.2 开启 `--enable-delegate` 启动网关
 
@@ -124,7 +129,7 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 | `4` | `needs_human` | 登录过期、人机校验或 Allow/Deny 确认卡片超时，需切去 Chrome 人工处理 |
 | `5` | `timed_out` | 超过 `--timeout-sec` |
 | `6` | `cancelled` | 任务被取消（`task cancel` 或 `Ctrl+C`） |
-| `7` | `completed_unreported` | Web 停止生成但未调用 `report_task_done`，可查看 `web_reply_excerpt` |
+| `7` | `completed_unreported` | Web 停止生成但未调用 `report_task_done`（默认不采信文本中的 `GEMLATCH_DONE:`；仅在显式开启 `--allow-text-sentinel`、`task_id` 匹配且未配置服务端 `--acceptance` 门时作为兜底生效），可查看 `web_reply_excerpt` |
 | `10` | `gateway_unreachable` | 网关未启动或未开启 `--enable-delegate` |
 | `11` | `workspace_conflict` | 存在未完成的活跃任务（可传 `--force`）或目标目录位于 `gateway_root` 外 |
 | `12` | `cdp_unavailable` | Chrome CDP 不可达或页面未就绪 |

@@ -4,10 +4,15 @@
 
 ## 1. Chrome CDP Launch & Discovery
 
-Launch everyday Chrome with loopback remote debugging:
+Launch Chrome with loopback remote debugging and a dedicated `--user-data-dir` (starting with Chrome 136, the default user data directory silently ignores `--remote-debugging-port`; sign in to Gemini once in the separate profile):
 
 ```powershell
-chrome.exe --remote-debugging-port=9222
+# Windows
+chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
+# macOS
+open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+# Linux
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
 ```
 
 - Discovery endpoint: `GET http://127.0.0.1:9222/json/list`
@@ -37,10 +42,10 @@ Prioritizes semantic attributes and custom elements over minified class names:
 
 - `get_pending_task` is annotated `readOnlyHint: true, destructiveHint: false` -> **zero Allow/Deny confirmation prompts**.
 - `report_task_done` is honestly annotated `readOnlyHint: false, destructiveHint: false, idempotentHint: true`.
-- If Gemini Web Developer Mode still displays an Allow/Deny card for `report_task_done`, or if the model finishes without calling the tool, `gemini_dom.rs` + `delegate.rs` provide a zero-deadlock fallback:
+- If Gemini Web Developer Mode still displays an Allow/Deny card for `report_task_done`, or if the model finishes without calling the tool, `gemini_dom.rs` + `delegate.rs` provide a fail-closed fallback:
   1. One optional nudge (enabled by default; pass `--no-nudge` to disable) after DOM settles idle for 3 consecutive samples (~6s).
-  2. Extraction of the last assistant reply text with single-line sentinel parsing: `GEMLATCH_DONE: {"status":"completed|failed|needs_input","summary":"..."}`.
-  3. If no sentinel is present, heuristic classification into `NeedsInput` (exit `3`) vs `CompletedUnreported` (exit `7`) with `web_reply_excerpt` + `git_diff_stat`.
+  2. By default, `report_task_done` MCP receipts are the sole trusted completion signal; any `GEMLATCH_DONE:` line in reply text is ignored. Only when `--allow-text-sentinel` is explicitly passed, the sentinel JSON's `task_id` matches the active task, and no server-side `acceptance_commands` gate is configured does `GEMLATCH_DONE:` take effect as a fallback (otherwise tasks with `acceptance_commands` are forced to `CompletedUnreported`, exit `7`).
+  3. If no trusted sentinel applies, heuristic classification into `NeedsInput` (exit `3`, when there is no git diff and the reply ends with `?`/`？`) vs `CompletedUnreported` (exit `7`) with `web_reply_excerpt` + `git_diff_stat`.
 
 ## 4. Live Calibration Command
 

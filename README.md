@@ -9,7 +9,7 @@
 [![Rust Edition](https://img.shields.io/badge/Rust_Edition-2024-orange.svg)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 
 > **Turn Gemini Web into your local Coding Agent — or a 0-token-wait subagent for Claude Code, Cursor & Antigravity.**
-> Zero browser extensions · 100% official Streamable HTTP MCP · Single Rust binary · Works with **any language** (Python, TypeScript/JS, Go, Rust, etc.).
+> Zero browser extensions · Core gateway: 100% official Streamable HTTP MCP · Optional `delegate` orchestration: loopback-only Chrome CDP · Single Rust binary · Works with **any language** (Python, TypeScript/JS, Go, Rust, etc.).
 
 <p align="center">
   <img src="docs/images/quota-comparison.png" alt="GemLatch: Main Agent Quota Savings & Dual-Mode Architecture" width="820">
@@ -20,7 +20,7 @@
 | ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](docs/images/demo-1-coding-agent.gif) | ![Demo 2: Antigravity/Claude Code dispatching to Gemini Web at 0 tokens](docs/images/demo-2-subagent-split.gif) |
 
 - **Slash Frontier Quota Burn (0 Tokens While Waiting)**: Antigravity, Claude Code, or Cursor dispatches heavy repo exploration and multi-file edits in one command, spending `0` host tokens while waiting and receiving only a compact `<= 3 KiB` JSON report (with full details persisted to `report_path`).
-- **Zero Plugins · 100% Official Native MCP · Compliance-First**: Connects directly to Google's official Developer Mode (Streamable HTTP MCP) with native function calling and official **Allow / Deny** confirmation cards—**zero private API reverse-engineering, zero cookie/token extraction, zero account pooling, and zero CAPTCHA/approval bypasses** ([see Compliance & Account Safety →](#compliance)).
+- **Zero Plugins · Official Core MCP + Loopback CDP · Compliance-First**: Core gateway connects directly to Google's official Developer Mode (Streamable HTTP MCP) with native function calling and official **Allow / Deny** confirmation cards; optional `delegate` mode uses loopback-only Chrome CDP to send tasks and poll replies—with **zero private API reverse-engineering, zero cookie/token extraction, zero account pooling, and zero CAPTCHA/approval bypasses** ([see Compliance & Account Safety →](#compliance)).
 - **Any Codebase, Single Binary**: Compiled as a zero-runtime-dependency Rust binary, yet **not limited to Rust**—works with any codebase (Python, TypeScript/JS, Go, Rust, C++, etc.) with ready-to-use multi-language `allowlist` templates.
 - **Safe-by-Default & Zero-Restart Hot-Switch**: Exposes 8 sandboxed tools by default, applies two-phase atomic patches with `.mcp-trash/` one-click rollback, and hot-switches projects in milliseconds via `gemlatch workspace set <dir>` without restarting the gateway or tunnel.
 
@@ -28,7 +28,7 @@
 |---|---|---|
 | **Main Agent Quota Burn** | Frontier model burns context reading files, iterating patches, and fixing lint/build errors | Host spends `0` tokens while waiting; receives a `<= 3 KiB` JSON summary (`report_path` on demand) |
 | **Cross-File Exploration Cost** | Dozens of round-trips or manual copy-paste between IDE and browser | Gemini Web runs zero-popup read-only recon via `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` |
-| **Plugin Dependency / Ban Risk** | Reverse-engineered API proxies, cookie replay, or fragile DOM extensions break on UI updates and risk bans | 100% official Streamable HTTP MCP + native **Allow / Deny** cards; zero credential scraping or bypasses ([details](#compliance)) |
+| **Plugin Dependency / Ban Risk** | Reverse-engineered API proxies, cookie replay, or fragile DOM extensions break on UI updates and risk bans | Core gateway: 100% official Streamable HTTP MCP + native **Allow / Deny** cards; optional `delegate`: loopback Chrome CDP with zero credential scraping or bypasses ([details](#compliance)) |
 | **Safety & Rollback** | Unbounded edits or external stdio servers with soft permission bypasses | Canonical path sandbox, shell-free `scoped_exec` allowlist, and `.mcp-trash/` atomic `rollback_last` |
 
 > **🔒 Safe-by-Default opt-in switches.** Out of the box, GemLatch exposes **8 tools** locked to a single `--root` sandbox; `shell_exec` and delegation tools are hidden and direct calls are rejected (`-32601`). Enable higher-privilege modes explicitly (`/health` reflects `tools`, `shell_exec`, `delegate`, `fs_mode`, and `unrestricted_fs`):
@@ -119,7 +119,7 @@ The short answer: **GemLatch is NOT a reverse-engineered private API wrapper, NO
 
 | Dimension | Gray-Market API Proxies / DOM Extensions | GemLatch (Official Native MCP Architecture) |
 |---|---|---|
-| **Protocol Layer** | Reverse-engineers undocumented Gemini private RPCs (e.g., `batchexecute`) or injects browser extensions to scrape/rewrite the DOM | **100% Official Google Native Streamable HTTP MCP** (implemented via the official `rmcp` SDK with standard `readOnlyHint` / `destructiveHint` annotations and native function calling) |
+| **Protocol Layer** | Reverse-engineers undocumented Gemini private RPCs (e.g., `batchexecute`) or injects browser extensions to scrape/rewrite the DOM | **Core MCP Gateway: 100% Official Google Native Streamable HTTP MCP** (`rmcp` SDK, standard `readOnlyHint` / `destructiveHint` annotations, native function calling); **Optional `delegate` layer: loopback-only Chrome CDP** |
 | **Credentials & Cookies** | Extracts, caches, or replays Google cookies, `SNlM0e`, or OAuth tokens—frequently tripping anomaly detection | **Zero credential touch**: the codebase never reads, extracts, stores, or forwards browser cookies, session tokens, or passwords |
 | **Account & Concurrency Model** | Multi-account rotation, shared token pools, or OpenAI-compatible resale proxies blasting concurrent requests | **Single user · serial human-paced tasks**: uses your own signed-in Chrome profile; the local task bus strictly enforces one active task at a time (`409 Conflict` on overlap) to prevent request flooding |
 | **Human Verification & Approvals** | Attempts headless anti-detect spoofing, CAPTCHA bypasses, or silent permission auto-clicks | **Hard-coded human-in-the-loop red lines (exit code `4`)**: no headless fingerprint spoofing; whenever Google shows a login wall, CAPTCHA/rate limit, or official **Allow / Deny** tool card, GemLatch **never bypasses or auto-clicks it** and hands control back to you in Chrome |
@@ -145,9 +145,9 @@ Trying to leverage Gemini Web quota previously meant either copy-pasting files b
 How GemLatch is engineered:
 
 - **Closed-Loop Subagent Delegation**: Combines a local task bus (`get_pending_task` / `report_task_done`) with a pure-Rust loopback Chrome CDP client so Gemini Web operates as an async worker subagent callable in one command — `0` host tokens while waiting, `<= 3 KiB` JSON report back (full report at `report_path`), `--template`, `--acceptance` gates, `delegate-batch`, `--cross-review`, fail-closed `--ui-mode` / `--web-model` gates, and `--workspace` zero-restart hot-switching.
-- **100% Official Protocol**: Implements MCP Streamable HTTP (`2025-11-25` and `2025-03-26`) via [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), enabling native structured function calling, multi-step Tool Chaining, and Gemini's native **Allow / Deny** confirmation cards for mutating tools.
+- **100% Official Core MCP Protocol**: Core gateway implements MCP Streamable HTTP (`2025-11-25` and `2025-03-26`) via [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), enabling native structured function calling, multi-step Tool Chaining, and Gemini's native **Allow / Deny** confirmation cards for mutating tools.
 - **8–11 Agent-Grade Composite Tools**: Compresses 40+ granular file operations into 8 safe-by-default (up to 11 opt-in) high-density tools, cutting round-trips while staying within bounded context budgets (read-only output defaults to configurable `96 KiB`; batch reads preserve complete lines and structured continuation ranges).
-- **Hard Filesystem Sandbox, Atomic Patch & Rollback**: Mandatory single `--root` by default, `fs::canonicalize` path validation, parent-traversal rejection, symlink-escape detection, and hard exclusion of `.git/`, `.mcp-trash/`, `target/`, and `node_modules/`. `safe_patch` preflights exact match counts in memory before touching disk, saves pre-write snapshots to `.mcp-trash/`, performs atomic temp-file renames with compensation on failure, optionally runs a `read_only` verifier in the same call, and supports one-click restoration via `rollback_last`.
+- **Hard Filesystem Sandbox, Atomic Patch & Rollback**: Mandatory single `--root` by default, `fs::canonicalize` path validation, parent-traversal rejection, symlink-escape detection, and hard exclusion of `.git/`, `.mcp-trash/`, `target/`, and `node_modules/`. `safe_patch` preflights exact match counts (and `create: true` new-file targets) in memory before touching disk, saves pre-write snapshots to `.mcp-trash/`, performs atomic temp-file renames with compensation on failure, optionally runs a `read_only` verifier in the same call, and supports one-click restoration via `rollback_last` (restoring modified files and deleting files created by that patch).
 - **Shell-Free Command Allowlist & Private Tunnel Isolation**: `scoped_exec` spawns approved binaries directly via `Command::new` (no `cmd /c`, `powershell`, or `sh`), enforces an 18-second process timeout (`kill_on_drop`), and caps output to first `4 KiB` + last `12 KiB`. Constant-time comparison against a 43-char URL-safe base64 256-bit key (`/mcp/<key>`), `404` on unknown routes/keys, and `403` on `/health`, `/abort`, or `/local/*` whenever proxy/forwarding headers or non-loopback `Host` headers are present.
 
 ---
@@ -163,9 +163,9 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 | `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
 | `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
 | `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `subpath`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
-| `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify` runs any `read_only = true` preset (e.g., `"cargo_check"`, `"ruff_check"`, `"tsc_check"`, `"go_vet"`, `"git_readonly"`) in the same turn. |
+| `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch (supports editing existing files and creating new files via `create: true` in default safe mode, requiring empty `old_str`, omitted `expect`, and a non-existent path): verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify` runs any `read_only = true` preset (e.g., `"cargo_check"`, `"ruff_check"`, `"tsc_check"`, `"go_vet"`, `"git_readonly"`) in the same turn. |
 | `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; multi-language and writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
-| `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot (supports cross-directory rollback in unrestricted mode with protected-path checks). |
+| `rollback_last` | `destructiveHint: true` | Atomically restores the contents and file permissions of modified files and deletes files created by the latest or specified `snapshot_id` from `.mcp-trash/` (supports cross-directory rollback in unrestricted mode with protected-path checks). |
 | `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default)/CMD with `subpath` (cross-directory in unrestricted mode), 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
 | `get_pending_task` | `readOnlyHint: true` | **Opt-in (`--enable-delegate`).** Lets Gemini Web fetch the active pending delegated task payload and constraints from the local task bus (read-only, zero approval cards). |
 | `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits structured completion summary, changed files, verification status, or blockers, waking up the blocking `gemlatch delegate` process immediately for the host agent. |
@@ -177,7 +177,7 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 - **Rust Toolchain**: Rust `1.96+` (Edition 2024; required only when building from source — prebuilt releases do not need Rust).
 - **Public HTTPS Tunnel CLI**: [ngrok](https://ngrok.com/) (recommended for free static domain & stability) or [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) installed and available in `PATH` (or placed in the repo root on Windows).
 - **Gemini Web Account Requirements** (per [Google's Custom Connected Apps guidelines](https://support.google.com/gemini/answer/17209137)): see [Unlock Gemini Web's Hidden Official MCP Mode](#prerequisites) above for the full list — in short, **English UI + US region + personal account + Gemini Apps Activity enabled**, plus access to Connected Apps / Developer Mode (`gemini.google.com/devmode`).
-- **For Subagent Delegation Mode (optional)**: Your regular Chrome launched with loopback-only `--remote-debugging-port=9222` and a signed-in Gemini Web tab.
+- **For Subagent Delegation Mode (optional)**: Chrome launched with loopback-only `--remote-debugging-port=9222` and a separate `--user-data-dir=<path>` (required since Chrome 136, which silently ignores `--remote-debugging-port` on the default profile) with a signed-in Gemini Web tab.
 
 ---
 
@@ -323,9 +323,14 @@ In chat, mention `@<Your App Name>` and ask Gemini to inspect your project with 
 
 Once connected in Gemini Web and running with `--enable-delegate` (or `enable_delegate = true`), connect your host agent in 3 quick steps:
 
-1. **Launch your signed-in Chrome with loopback debugging** and probe the connection:
+1. **Launch Chrome with loopback debugging and a dedicated `--user-data-dir`** (since Chrome 136, the default user data directory silently ignores `--remote-debugging-port`; sign in to Gemini once in this separate profile), then probe the connection:
    ```powershell
-   chrome.exe --remote-debugging-port=9222
+   # Windows
+   chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
+   # macOS
+   open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+   # Linux
+   google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
    gemlatch task probe-cdp --cdp-port 9222
    ```
 2. **Install the quota-first delegation rule**: Copy [`examples/delegation-rule.en.md`](examples/delegation-rule.en.md) ([简体中文](examples/delegation-rule.md)) into `~/.gemini/config/rules/` (Antigravity), `CLAUDE.md` (Claude Code), or `.cursor/rules/` (Cursor), pointing it at [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1) (Windows) or [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh) (Linux/macOS), your `@mention` name, and optional `--ui-mode` / `--web-model` gates.

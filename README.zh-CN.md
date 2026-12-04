@@ -9,7 +9,7 @@
 [![Rust Edition](https://img.shields.io/badge/Rust_Edition-2024-orange.svg)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 
 > **把 Gemini 网页端变成你的本地 Coding Agent，或成为 Antigravity（反重力）/ Claude Code / Cursor 的「等待期 0 Token」执行子代理。**
-> 零浏览器插件 · 100% 官方原生 Streamable HTTP MCP · 单二进制零依赖（Rust 仅是网关实现，支持 **Python / TS / JS / Go / Rust** 等任意语言项目）。
+> 零浏览器插件 · 核心网关 100% 官方原生 Streamable HTTP MCP · 可选 `delegate` 编排层采用本机回环 Chrome CDP · 单二进制零依赖（Rust 仅是网关实现，支持 **Python / TS / JS / Go / Rust** 等任意语言项目）。
 
 <p align="center">
   <img src="docs/images/quota-comparison-zh.png" alt="GemLatch：主代理额度节省与双模式架构对比" width="820">
@@ -20,7 +20,7 @@
 | ![Demo 1：@gemlatch 本地 Coding Agent 读码改码与自动验证](docs/images/demo-1-coding-agent.gif) | ![Demo 2：Antigravity / Claude Code 单命令派单，Gemini 网页端施工并回传精简 JSON](docs/images/demo-2-subagent-split.gif) |
 
 - **狠省主力高配额度（等待期 0 Token）**：Antigravity（反重力）/ Claude Code / Cursor 单命令外包大范围读码与跨文件施工，主代理等待期 `0` Token 消耗，完工仅收回 `<= 3 KiB` 紧凑 JSON 简报（完整报告落盘至 `report_path`）。
-- **零插件 · 100% 官方原生 MCP · 合规防封**：直连 Google 官方 Developer Mode（Streamable HTTP MCP），原生 Function Call + 官方 **Allow / Deny** 确认卡片；**不逆向私有 API、不碰 Cookie/Token、不做号池并发、不绕过人机验证**（[详见合规与账号安全说明 →](#compliance)）。
+- **零插件 · 核心原生 MCP + 回环 CDP · 合规防封**：核心 MCP 网关直连 Google 官方 Developer Mode（Streamable HTTP MCP），原生 Function Call + 官方 **Allow / Deny** 确认卡片；可选 `delegate` 子代理编排层使用本机回环 Chrome CDP 驱动页面发送任务与轮询回复，同样**不逆向私有 API、不碰 Cookie/Token、不做号池并发、不绕过登录/人机验证/Allow 确认卡片**（[详见合规与账号安全说明 →](#compliance)）。
 - **任意语言代码库 · 单二进制零依赖**：网关本身用 Rust 编译为单个可执行文件，但**绝不限于 Rust 项目**——支持 Python / TypeScript / JS / Go / Rust / C++ 等任意语言仓库，内置多语言 `allowlist` 模板。
 - **默认最安全 & 零重启毫秒切项目**：默认仅开放 8 个沙箱工具、两阶段原子补丁 + `.mcp-trash/` 一键回滚，并支持 `gemlatch workspace set <dir>` 零重启毫秒级热切工作区。
 
@@ -28,7 +28,7 @@
 |---|---|---|
 | **主代理额度消耗** | 主力模型反复读文件、试错改代码、修 Lint/编译错误，上下文快速爆表 | 主代理等待期 `0` Token，完工仅接收 `<= 3 KiB` 紧凑 JSON 报告（按需读 `report_path`） |
 | **跨文件探索成本** | 手动在 IDE 与浏览器间来回复制粘贴，多轮消耗主代理上下文 | Gemini 网页端通过 `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` 零弹窗全自动侦察 |
-| **插件依赖 / 封号风险** | 依赖逆向抓包反代、Cookie 转发或脆弱 DOM 外挂，改版即失效且极易触发风控 | 100% 官方原生 Streamable HTTP MCP + 原生 **Allow / Deny** 确认，不碰凭证不绕校验（[详情](#compliance)） |
+| **插件依赖 / 封号风险** | 依赖逆向抓包反代、Cookie 转发或脆弱 DOM 外挂，改版即失效且极易触发风控 | 核心网关 100% 官方原生 Streamable HTTP MCP + 原生 **Allow / Deny** 确认；可选 `delegate` 走本机回环 Chrome CDP，不碰凭证不绕校验（[详情](#compliance)） |
 | **安全边界与回滚** | 无界修改或外部 stdio 代理存在软权限绕过风险 | 规范路径硬沙箱、无 Shell `scoped_exec` 白名单、`.mcp-trash/` 原子 `rollback_last` |
 
 > **🔒 Safe-by-Default 多模式开关（默认最安全）**：开箱即用的默认配置只暴露 **8 个工具** 并锁定在单个 `--root` 沙箱内，`shell_exec` 与委派工具均隐藏且直接调用会被拒绝（JSON-RPC `-32601`）。所有高权限扩展均需显式启用（`/health` 的 `tools`、`shell_exec`、`delegate`、`fs_mode`、`unrestricted_fs` 字段会同步反映当前模式）：
@@ -119,7 +119,7 @@ flowchart TD
 
 | 维度 | 常见灰产逆向反代 / 网页外挂 | GemLatch（官方原生 MCP 路线） |
 |---|---|---|
-| **通信协议** | 逆向抓包 Google 内部私有 RPC（如 `batchexecute`），或注入浏览器扩展劫持 DOM 解析文本 | **100% Google 官方原生 Streamable HTTP MCP**（基于官方 `rmcp` SDK，严格实现 `readOnlyHint` / `destructiveHint` 注解与官方 Function Call） |
+| **通信协议** | 逆向抓包 Google 内部私有 RPC（如 `batchexecute`），或注入浏览器扩展劫持 DOM 解析文本 | **核心 MCP 网关：100% Google 官方原生 Streamable HTTP MCP**（基于官方 `rmcp` SDK，严格实现 `readOnlyHint` / `destructiveHint` 注解与官方 Function Call）；**可选 `delegate` 编排层：本机回环 Chrome CDP** |
 | **账号凭证 / Cookie** | 提取、缓存或重放 Google Cookie、`SNlM0e` / OAuth Token，极易触发异地或异常会话风控 | **零凭证接触**：代码库从不读取、提取、保存或转发任何浏览器 Cookie、Token 或密码 |
 | **账号形态与并发** | 多账号轮询、共享号池、对外封装成 OpenAI API 并发刷请求或转售 | **单人单号 · 串行真实节奏**：仅使用你本机已登录的个人真实 Chrome，本地任务总线通过 `409 Conflict` 强约束同时只执行 1 个活跃任务，杜绝并发洪泛 |
 | **权限确认与人机校验** | 静默绕过权限确认、尝试自动过 CAPTCHA 或伪造无头浏览器指纹 | **代码级硬红线（退出码 `4`）**：不做无头反检测伪装；遇到登录过期、CAPTCHA/限流或官方 **Allow / Deny** 写操作确认卡片时，**绝不绕过、绝不自动代点**，立即交还给你本人在浏览器亲自处理 |
@@ -145,9 +145,9 @@ flowchart TD
 这四个核心分别是怎么实现的：
 
 - **Antigravity 子代理闭环委派**：基于本地任务总线（`get_pending_task` / `report_task_done`）与纯 Rust 回环 Chrome CDP 客户端，将 Gemini 网页端封装为可被单命令调度的异步执行子代理——主代理阻塞等待期间 `0` Token，完工只收回 `<= 3 KiB` 紧凑 JSON 报告与标准退出码（`0–7, 10–14`），并支持 `--ui-mode` / `--web-model` 发前硬性门禁与 `--workspace` 零重启热切。
-- **100% 官方标准协议**：基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
+- **核心 100% 官方标准协议**：核心 MCP 网关基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
 - **8–11 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为默认 8 个（按需扩展至 11 个）高信息密度工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
-- **硬沙箱、原子补丁与回滚**：默认强制单 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`；`safe_patch` 在内存全量校验 `old_str` 出现次数后自动快照到 `.mcp-trash/` 并原子替换，可选同轮执行 `verify="cargo_check"`，随时可用 `rollback_last` 字节级复原或删除误建文件。
+- **硬沙箱、原子补丁与回滚**：默认强制单 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`；`safe_patch`（默认安全模式同时支持编辑既有文件与 `create: true` 显式新建文件）在内存全量校验 `old_str` 出现次数或新建目标不存在后自动快照到 `.mcp-trash/` 并原子替换，可选同轮执行 `verify="cargo_check"`，随时可用 `rollback_last` 原子还原既有文件内容/权限并删除该次补丁新建的文件。
 - **无 Shell 命令白名单与私密隧道隔离**：`scoped_exec` 通过 `Command::new` 直接传参（禁用解释器与元字符、18 秒硬超时）；基于 `subtle` 对 43 位 URL-safe Base64 256-bit 密钥做恒定时间比对（错误路径一律空体 `404`）；`/health`、`/abort` 与 `/local/*` 检查回环连接与转发头，经隧道访问一律返回 `403`。
 
 ---
@@ -163,9 +163,9 @@ flowchart TD
 | `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
 | `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
 | `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`subpath`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
-| `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
+| `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改（默认安全模式支持编辑既有文件与 `create: true` 新建文件，后者要求 `old_str` 为空、省略 `expect` 且目标尚不存在）：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
 | `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
-| `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件；自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
+| `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 原子恢复最新或指定 `snapshot_id` 中被补丁修改的文件内容与文件权限，并删除该次补丁新建的文件（自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
 | `shell_exec` | `destructiveHint: true` | **需显式开启（`--enable-shell-exec`）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`（自由模式支持跨目录路径）、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
 | `get_pending_task` | `readOnlyHint: true` | **需显式开启（`--enable-delegate`）**。供 Gemini 网页端拉取本地任务总线中当前待办委派任务详情与约束（纯只读、零弹窗）。 |
 | `report_task_done` | `idempotentHint: true` | **需显式开启（`--enable-delegate`）**。结构化回报任务完工摘要、修改文件清单、验证结果或阻塞问题，秒级唤醒阻塞中的 `gemlatch delegate` 进程并返回给 Antigravity。 |
@@ -177,7 +177,7 @@ flowchart TD
 - **Rust 工具链**：Rust `1.96+`（Edition `2024`；`Cargo.lock` 中锁定的依赖要求此版本；若直接下载预编译 Release 则无需安装）。
 - **公网 HTTPS 隧道工具**：推荐 [ngrok](https://ngrok.com/)（免费固定域名，更稳定）或 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 并加入 `PATH`（Windows 也可直接放到仓库根目录）。
 - **Gemini 网页端条件**（依据 [Google 官方 Custom Connected Apps 说明](https://support.google.com/gemini/answer/17209137)）：完整清单见上文[使用前提](#prerequisites)，核心是 **English 界面 + 美国地区 + 个人账号 + 开启 Gemini Apps Activity**，且账号能进入 Connected Apps / Developer Mode（`gemini.google.com/devmode`）。
-- **Antigravity 子代理模式（可选）**：日常 Chrome 开启本机回环调试端口 `--remote-debugging-port=9222`（仅监听 `127.0.0.1`），并保持已登录的 Gemini 网页端标签页。
+- **Antigravity 子代理模式（可选）**：Chrome 开启本机回环调试端口 `--remote-debugging-port=9222` 并配合独立 `--user-data-dir=<path>`（自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`），首次在独立 profile 中登录一次 Gemini 网页端。
 
 ---
 
@@ -323,9 +323,14 @@ https://<your-domain>/mcp/<43-char-key>
 
 完成上方绑定并以 `--enable-delegate`（或 `enable_delegate = true`）启动网关后，只需 3 步即可让 Antigravity 自动调度 Gemini 网页端干活：
 
-1. **以回环调试端口启动已登录 Gemini 的 Chrome**，并体检连接：
+1. **以回环调试端口 + 独立 `--user-data-dir` 启动 Chrome**（自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`，首次需在独立 profile 中登录一次 Gemini），并体检连接：
    ```powershell
-   chrome.exe --remote-debugging-port=9222
+   # Windows
+   chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
+   # macOS
+   open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+   # Linux
+   google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
    gemlatch task probe-cdp --cdp-port 9222
    ```
 2. **安装 Antigravity 省额委派规则**：将 [`examples/delegation-rule.md`](examples/delegation-rule.md)（[English](examples/delegation-rule.en.md)）复制到 `~/.gemini/config/rules/`（Claude Code 放入 `CLAUDE.md`，Cursor 放入 `.cursor/rules/`），并配置好 [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1)（或 Linux/macOS 的 [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh)）路径、`-Mention` 名称及可选的 `--ui-mode` / `--web-model` 门禁。
