@@ -1,5 +1,27 @@
 # Changelog / 更新说明
 
+## 0.5.1 (2026-12-05)
+
+### ✨ 首跑闭环、一键接入主 Agent、Allow 实时提醒与社区 Linux `sh` 修复
+
+- **一键接入主 Agent 自动外包（`gemlatch install-rule`）**：
+  - 新增 `gemlatch install-rule --agent antigravity|claude|cursor --mention <AppName>`（支持 `--lang zh|en`、`--scope global|project`、`--ui-mode`、`--web-model`、`--output`、`--dry-run`、`--force`），自动探测本机 `examples/dispatch-delegate.{ps1,sh}` 真实绝对路径、填入应用名并默认附带 `-AutoSwitchWorkspace` / `--auto-switch-workspace`，彻底解决全局规则跨项目找不到脚本与越界报错问题。
+  - Antigravity 自动写入 `~/.gemini/config/rules/gemlatch-delegation.md`（保留 `trigger: always_on` frontmatter）；Claude Code 使用幂等标记块安全更新 `~/.claude/CLAUDE.md` / 项目 `CLAUDE.md`（不破坏已有内容）；Cursor 写入 `.cursor/rules/gemlatch-delegation.mdc`。
+  - 同步升级 `examples/delegation-rule.md` 与 `examples/delegation-rule.en.md`（移除过时 `v0.4` 标注、改用显式 `<GEMLATCH_DIR>` 绝对路径占位符、补齐单轮写任务书+派单范式与退出码 `10` 停手防烧额度红线）。
+- **Allow / Deny 授权卡片实时提醒（100% 合规，绝不自动点击）**：
+  - `delegate` Watchdog 首次检测到 Gemini Web 弹出 Allow / Deny 卡片时，立即在 `stderr` 输出响铃提示（`\x07`）并异步触发轻量系统桌面通知（Windows 托盘气泡 / macOS `osascript` / Linux `notify-send`），避免 Chrome 被 IDE 遮挡导致白等超时；设置 `GEMLATCH_NO_NOTIFY=1` 可关闭桌面通知，不影响 `stdout` JSON 格式。
+- **`gemlatch doctor` 诊断增强与模块化拆分**：
+  - 新增 **`tunnel`** 检查（回环探测 `127.0.0.1:4040/api/tunnels` 与 `.runtime/processes.json` 非敏感元数据，绝不读取密钥；未检测到时给出 `[WARN]` 不破坏退出码，`--skip-cdp` 下同样生效）与 **`gemini_language`** 检查（读取 `document.documentElement.lang`，非 `en*` 页面标 `[WARN]` 提示切换 English (US) 以显示 Developer Mode 入口）。
+  - 将 `src/delegate/doctor.rs` 拆分为 `src/delegate/doctor/{mod.rs, checks.rs}` 提升可维护性，并更新 Windows CDP Hint 优先引导 `.\scripts\start-chrome.ps1`。
+- **Windows 一键启动体验全面打磨**：
+  - `scripts/start.ps1` 与 `scripts/rotate-key.ps1` 默认隧道由 `cloudflared` 切换为 `auto`（优先 `ngrok`，未安装自动回退 `cloudflared`），支持将显式 `-NgrokDomain` 自动保存至 `.runtime/ngrok-domain.txt` 供后续双击自动复用，并完善双路线隧道指引（30 秒免注册体验 `cloudflared` vs 长期稳用 `ngrok` 免费静态域名）。
+  - 新增 `scripts/start-chrome.ps1`（自动定位 `chrome.exe` 并带独立 `--user-data-dir` 拉起 CDP 9222）与 `scripts/start-delegate.bat`（双击一键启动模式二网关，成功后自动检测并拉起调试版 Chrome 9222，并提醒首次 8→10 工具切换需在 Developer Mode 刷新）；`scripts/start.bat` 支持 `%*` 参数透传；同步加入 Windows Release ZIP 打包清单。
+- **Linux / Unix `shell_exec` 默认 `sh` 兼容（感谢首位社区贡献者 [@Hilo114](https://github.com/Hilo114)，PR [#4](https://github.com/DicSeek/gemlatch/pull/4)）**：
+  - 修复非 Windows 平台上 `Shell::default()` 与 `shell_exec` 默认尝试调用 `powershell` 的问题，统一对齐 `Shell::platform_default()`（Windows 默认 `powershell`，Linux/macOS 默认 `sh`），并按平台区分 `SERVER_INSTRUCTIONS` 与 `shell_exec` 工具 schema 描述。
+- **文档与首跑排障完善**：
+  - 中英文 `README` Quick Start 补齐第 6 步（`gemlatch install-rule` 自动接入）、`gemlatch doctor` 排障入口及醒目 `[!IMPORTANT]` 提示框（明确提醒新对话必须 `@<你的应用名>` 激活 MCP 工具、装规则后需新开主 Agent 对话）。
+  - `docs/delegate-guide.md` 与 `docs/setup.md` 补齐真实 `gemlatch doctor` 输出样例、`install-rule` 参数表、模式一升模式二刷新提醒以及 Allow / Deny 授权窗口 3 招合规降弹窗 FAQ。
+
 ## 0.5.0 (2026-12-04)
 
 ### ✨ 开发者体验升级：`gemlatch doctor`、`-Tunnel ngrok` 与首跑防坑修复
