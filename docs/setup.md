@@ -19,7 +19,11 @@ Download the matching archive from [GitHub Releases](https://github.com/DicSeek/
 | Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 | macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 
-Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` on Linux/macOS); Windows `start.bat` / `scripts/start.ps1` stores generated runtime files under `.runtime/secret.key`. `scripts/start.ps1` (and `start.bat`) defaults to `-Tunnel auto` (prefers `ngrok` if installed, else falls back to `cloudflared`), and also accepts `-Tunnel ngrok` or `-Tunnel cloudflared`. Install `ngrok` (`winget install Ngrok.Ngrok && ngrok config add-authtoken <token>`) or `cloudflared` (`winget install Cloudflare.cloudflared`), or drop `ngrok.exe` / `cloudflared.exe` into the extraction root.
+Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` on Linux/macOS); Windows `start.bat` / `scripts/start.ps1` stores generated runtime files under `.runtime/secret.key`. `scripts/start.ps1` (and `start.bat`) defaults to `-Tunnel auto` (prefers `ngrok` if installed, else falls back to `cloudflared`), and also accepts `-Tunnel ngrok` or `-Tunnel cloudflared`.
+
+**Two tunnel paths** (or drop `ngrok.exe` / `cloudflared.exe` into the extraction root):
+- **30-second tryout (no signup)**: install `cloudflared` (`winget install Cloudflare.cloudflared`) for instant Quick Tunnels (note: the URL changes on each restart).
+- **Long-term static URL (recommended)**: install `ngrok` (`winget install Ngrok.Ngrok && ngrok config add-authtoken <token>`). Free ngrok accounts include 1 permanent static domain; pass `-NgrokDomain <domain>` once and `start.ps1` saves it to `.runtime/ngrok-domain.txt` so future `start.bat` / `start-delegate.bat` double-clicks reuse the same URL automatically.
 
 ### 2. Build from Source (Optional)
 
@@ -42,9 +46,9 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, 
 
 ```powershell
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, -Tunnel auto: prefers ngrok, else cloudflared)
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (add -NgrokDomain <domain> for static URL)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (pass -NgrokDomain <domain> once to save to .runtime/ngrok-domain.txt)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto; or double-click start-delegate.bat)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto; double-clicking start-delegate.bat also auto-launches debug Chrome 9222)
 .\scripts\start-chrome.ps1                                                       # Launch Chrome 136+ with CDP 9222 and dedicated profile
 .\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked

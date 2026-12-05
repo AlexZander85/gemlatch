@@ -38,6 +38,7 @@ $keyFile = Join-Path $runtimeDir 'secret.key'
 $urlFile = Join-Path $runtimeDir 'current-mcp-url.txt'
 $stateFile = Join-Path $runtimeDir 'processes.json'
 $lastWorkspaceFile = Join-Path $runtimeDir 'last-workspace.txt'
+$ngrokDomainFile = Join-Path $runtimeDir 'ngrok-domain.txt'
 $gatewayLog = Join-Path $runtimeDir 'gateway.log'
 $tunnelLog = Join-Path $runtimeDir 'tunnel.log'
 $tunnelStderrLog = Join-Path $runtimeDir 'tunnel.stderr.log'
@@ -157,6 +158,12 @@ try {
         throw "Missing allowlist.toml in repository root: $repoAllowlist"
     }
 
+    if ([string]::IsNullOrWhiteSpace($NgrokDomain) -and (Test-Path -LiteralPath $ngrokDomainFile -PathType Leaf)) {
+        $savedDomain = ([IO.File]::ReadAllText($ngrokDomainFile)).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($savedDomain)) {
+            $NgrokDomain = $savedDomain
+        }
+    }
     $ngrokSpec = Validate-NgrokDomain $NgrokDomain
     $resolvedTunnel = $Tunnel
     $ngrokExe = Find-TunnelBinary 'ngrok'
@@ -164,7 +171,12 @@ try {
     if ($resolvedTunnel -eq 'auto') {
         if ($null -ne $ngrokExe) { $resolvedTunnel = 'ngrok' }
         elseif ($null -ne $cloudflaredExe) { $resolvedTunnel = 'cloudflared' }
-        else { throw "Neither ngrok nor cloudflared was found in PATH or $repoRoot. Install ngrok (winget install Ngrok.Ngrok) or cloudflared (winget install Cloudflare.cloudflared)." }
+        else {
+            throw ("Neither ngrok nor cloudflared was found in PATH or $repoRoot.`n" +
+                "Choose one of two setup paths:`n" +
+                "  - Quick 30s tryout (no signup): winget install Cloudflare.cloudflared`n" +
+                "  - Long-term static URL (recommended): winget install Ngrok.Ngrok, then run 'ngrok config add-authtoken <your-token>' (free accounts include 1 permanent static domain; pass -NgrokDomain <domain> once and it is saved automatically).")
+        }
     }
     if ($resolvedTunnel -eq 'ngrok') {
         if ($null -eq $ngrokExe) {
@@ -185,6 +197,11 @@ try {
     }
 
     New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+    if ($PSBoundParameters.ContainsKey('NgrokDomain') -and $null -ne $ngrokSpec) {
+        $cleanDomain = $NgrokDomain.Trim()
+        [IO.File]::WriteAllText($ngrokDomainFile, "$cleanDomain`r`n", $utf8)
+        Write-Host "Saved static ngrok domain ($cleanDomain) to $ngrokDomainFile for future start.bat / start-delegate.bat runs." -ForegroundColor Cyan
+    }
     $previousKey = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-PrivateKey } else { $null }
 
     # Stop only this gateway/tunnel pair, never unrelated processes.
@@ -356,7 +373,7 @@ try {
         Write-Warning "Clipboard unavailable. The complete endpoint is saved in $urlFile."
     }
     Write-Host "$resolvedTunnel PID: $($tunnelProcess.Id). Public HTTPS MCP handshake verified."
-    if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: pass -NgrokDomain <your-static-domain> (or $env:GEMLATCH_NGROK_DOMAIN) for a fixed URL.' }
+    if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: free ngrok accounts include 1 permanent static domain. Pass -NgrokDomain <your-domain> once to save it to .runtime\ngrok-domain.txt so restarts reuse the same URL without updating Gemini Web.' }
 } catch {
     if ($cleanupNeeded) {
         foreach ($child in @($tunnelProcess, $gatewayProcess)) {

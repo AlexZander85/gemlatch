@@ -80,7 +80,18 @@ echo.
 if not "%RC%"=="0" (
     echo [失败] 启动脚本以退出码 %RC% 结束，请查看上方报错信息。
 ) else (
-    echo [完成] 启动脚本已结束。
+    echo [完成] 模式二网关已启动。
+    if exist "%~dp0scripts\start-chrome.ps1" (
+        echo.
+        echo 正在检测并拉起调试版 Chrome ^(9222^)...
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-chrome.ps1"
+        if errorlevel 1 (
+            echo [提示] 未能自动拉起调试版 Chrome，请手动运行 .\scripts\start-chrome.ps1 -ChromePath "<chrome.exe路径>"
+        )
+    )
+    echo.
+    echo [提示] 首次从模式一（8 工具）切换到模式二（10 工具）时，请回 Gemini 网页端 Developer Mode 点一次编辑/保存刷新，确认工具数变为 10 个后再派单。
+    echo [提示] 可运行 .\gemlatch.exe doctor 一键核验全链路。
 )
 pause
 endlocal

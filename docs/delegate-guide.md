@@ -7,7 +7,7 @@ GemLatch 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验�
 ### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```powershell
-# Windows 一键脚本（推荐：自动探测 9222 端口、定位 chrome.exe 并创建独立 profile）
+# Windows 一键脚本（推荐：自动探测 9222 端口、定位 chrome.exe 并创建独立 profile；双击 start-delegate.bat 时也会自动调用）
 .\scripts\start-chrome.ps1
 
 # Windows 手动命令（PowerShell: auto-locate chrome.exe and expand $env:LOCALAPPDATA）
@@ -32,7 +32,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 ### 1.2 开启 `--enable-delegate` 启动网关
 
 ```powershell
-# Windows 发布包根目录可直接双击 start-delegate.bat，或运行 PowerShell 一键脚本
+# Windows 发布包根目录可直接双击 start-delegate.bat（自动拉起网关并检测/启动调试版 Chrome 9222），或运行 PowerShell 一键脚本
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate
 
 # 或手动启动
@@ -40,6 +40,8 @@ gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file 
 ```
 
 默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
+
+> **重要提示**：**首次从模式一（8 工具）切到模式二（10 工具）时，务必回 Gemini 网页端 Developer Mode 刷新 / 重新保存一次 MCP App，确认工具数变为 10 个后再派单**（Gemini 网页端会缓存旧工具列表）。
 
 ### 1.3 `gemlatch install-rule` 一键安装主 Agent 全局规则
 
@@ -239,7 +241,7 @@ model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard
 这是 **Google Gemini Developer Mode 的原生安全机制**：
 - 声明了 `readOnlyHint: true` 的只读工具（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、`get_pending_task`）默认 **0 弹窗**自动放行；
 - 写文件工具（`safe_patch`、`rollback_last`）和执行命令工具（`scoped_exec`、`shell_exec`）会被 Gemini 网页端强制拦截并弹出 **Allow / Deny** 确认卡片；
-- **GemLatch 合规红线**：严禁通过 CDP 自动代点 Allow 或绕过安全确认卡片。
+- **GemLatch 合规红线**：严禁通过 CDP 自动代点 Allow 或绕过安全确认卡片。检测到 Allow / Deny 确认卡片时，CLI 会即时在终端响铃提示并在桌面端弹出提醒通知（不会自动点击，设置 `GEMLATCH_NO_NOTIFY=1` 可静音桌面通知）。
 
 ### 如何合规减少弹窗？
 1. **两阶段漏斗（Recon → 一次合并施工）**：先用 `-Template recon` 让 Gemini 纯只读摸清所有路径与行号（0 弹窗），再用 `-Template build` 要求它把所有文件改动合并成 **1–2 次多文件 `safe_patch`** 一次性提交，而不是改一个文件弹一次。

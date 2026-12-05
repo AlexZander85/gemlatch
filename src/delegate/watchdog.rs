@@ -451,6 +451,92 @@ pub(super) async fn execute_delegate_internal(
 
     Ok(report)
 }
+
+fn approval_card_appeared(approval_notified: &mut bool, visible: bool) -> bool {
+    let was_notified = std::mem::replace(approval_notified, visible);
+    visible && !was_notified
+}
+
+#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
+fn desktop_notify_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn notify_approval_required() {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        use std::process::{Command, Stdio};
+
+        if cfg!(test)
+            || desktop_notify_disabled(std::env::var("GEMLATCH_NO_NOTIFY").ok().as_deref())
+        {
+            return;
+        }
+
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = r"
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $icon = New-Object System.Windows.Forms.NotifyIcon
+    try {
+        $icon.Icon = [System.Drawing.SystemIcons]::Information
+        $icon.BalloonTipTitle = 'GemLatch - Approval Required'
+        $icon.BalloonTipText = 'Gemini Web is waiting for your Allow / Deny decision in Chrome.'
+        $icon.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+        $icon.Visible = $true
+        $icon.ShowBalloonTip(8000)
+        Start-Sleep -Seconds 9
+    } finally {
+        $icon.Dispose()
+    }
+} catch {}
+";
+            let mut command = Command::new("powershell.exe");
+            command.creation_flags(CREATE_NO_WINDOW).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ]);
+            command
+        };
+
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = Command::new("osascript");
+            command.args([
+                "-e",
+                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "GemLatch - Approval Required""#,
+            ]);
+            command
+        };
+
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            let mut command = Command::new("notify-send");
+            command.args([
+                "GemLatch - Approval Required",
+                "Gemini Web is waiting for your Allow / Deny decision in Chrome.",
+            ]);
+            command
+        };
+
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Dropping the child keeps the notification running and lets Tokio reap it.
+        let _ = tokio::process::Command::from(command).spawn();
+    }
+}
+
 async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
     let deadline = Instant::now() + Duration::from_secs(ctx.opts.timeout_sec.max(5));
     let mut idle_samples = 0u8;
@@ -459,7 +545,7 @@ async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
     let mut nudged = false;
     let mut nudge_deadline: Option<Instant> = None;
     let mut approval_since: Option<Instant> = None;
-    let mut approval_warned = false;
+    let mut approval_notified = false;
     let mut last_envelope: Option<TaskEnvelope> = None;
 
     loop {
@@ -510,7 +596,19 @@ async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
             ctx.task_id, *ctx.last_seq
         );
         let wait_fut = get_json::<TaskEnvelope>(ctx.opts.port, &wait_path, Duration::from_secs(5));
-        let probe_fut = probe_page(ctx.cdp, ctx.selectors);
+        let probe_fut = async {
+            let result = probe_page(ctx.cdp, ctx.selectors).await;
+            // Alert as soon as the probe returns, even while the gateway long poll is pending.
+            if let Ok(probe) = &result
+                && approval_card_appeared(&mut approval_notified, probe.approval_card_visible)
+            {
+                eprintln!(
+                    "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+                );
+                notify_approval_required();
+            }
+            result
+        };
 
         let (wait_res, probe_res) = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -625,12 +723,6 @@ async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
                 .map_or(0, |e| e.mcp_heartbeat.in_flight_calls);
             if probe.approval_card_visible && in_flight == 0 {
                 let since = *approval_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_secs(5) && !approval_warned {
-                    eprintln!(
-                        "\x07[gemlatch delegate] Action required in Chrome: please click Allow/Deny on the Gemini Web tool card."
-                    );
-                    approval_warned = true;
-                }
                 if ctx.opts.approval_timeout_sec == 0
                     || since.elapsed() >= Duration::from_secs(ctx.opts.approval_timeout_sec)
                 {
@@ -669,7 +761,6 @@ async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
                 continue;
             } else {
                 approval_since = None;
-                approval_warned = false;
             }
 
             if heartbeat_active || probe.generating {
@@ -864,4 +955,28 @@ async fn finish_with_fallback(input: FinishFallbackInput<'_>) -> DelegateReport 
         Some(trimmed.to_owned()),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{approval_card_appeared, desktop_notify_disabled};
+
+    #[test]
+    fn approval_card_alert_triggers_on_each_rising_edge() {
+        let mut notified = false;
+        assert!(!approval_card_appeared(&mut notified, false));
+        assert!(approval_card_appeared(&mut notified, true));
+        assert!(!approval_card_appeared(&mut notified, true));
+        assert!(!approval_card_appeared(&mut notified, false));
+        assert!(approval_card_appeared(&mut notified, true));
+    }
+
+    #[test]
+    fn desktop_notify_disabled_parses_env_values() {
+        for value in ["1", "true", "TRUE", "TrUe"] {
+            assert!(desktop_notify_disabled(Some(value)), "{value}");
+        }
+        assert!(!desktop_notify_disabled(Some("0")));
+        assert!(!desktop_notify_disabled(None));
+    }
 }
