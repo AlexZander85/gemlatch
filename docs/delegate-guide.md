@@ -7,7 +7,10 @@ GemLatch 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验�
 ### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```powershell
-# Windows (PowerShell: auto-locate chrome.exe and expand $env:LOCALAPPDATA)
+# Windows 一键脚本（推荐：自动探测 9222 端口、定位 chrome.exe 并创建独立 profile）
+.\scripts\start-chrome.ps1
+
+# Windows 手动命令（PowerShell: auto-locate chrome.exe and expand $env:LOCALAPPDATA）
 $chrome = @(
   "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
   "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
@@ -29,7 +32,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 ### 1.2 开启 `--enable-delegate` 启动网关
 
 ```powershell
-# PowerShell 一键脚本
+# Windows 发布包根目录可直接双击 start-delegate.bat，或运行 PowerShell 一键脚本
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate
 
 # 或手动启动
@@ -37,6 +40,29 @@ gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file 
 ```
 
 默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
+
+### 1.3 `gemlatch install-rule` 一键安装主 Agent 全局规则
+
+无需手动复制模板并替换绝对路径，直接运行 `gemlatch install-rule` 即可把委派规则写入对应宿主 Agent 的规则位置（自动填入当前 `gemlatch` 所在目录绝对路径与 `--mention` 名称）：
+
+```bash
+gemlatch install-rule --agent antigravity --mention <YourAppName>
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--agent antigravity\|claude\|cursor` | 目标宿主 Agent（必填） |
+| `--mention <name>` | Gemini Web 中绑定的 Custom MCP App 名称（默认 `gemlatch`） |
+| `--lang zh\|en` | 规则语言（默认 `zh`） |
+| `--scope global\|project` | 写入全局配置或当前项目配置（Antigravity / Claude 默认 `global`，Cursor 默认 `project` 且不支持 `global`，除非显式指定 `--output`） |
+| `--ui-mode <mode>` | 可选，预设默认 `-UiMode` / `--ui-mode` 门禁（如 `task`） |
+| `--web-model <models>` | 可选，预设默认 `-WebModel` / `--web-model` 门禁（如 `"Pro,Thinking"`） |
+| `--dry-run` | 仅预览写入路径与内容，不实际落盘 |
+
+各 Agent 默认写入路径：
+- **Antigravity**：`~/.gemini/config/rules/gemlatch-delegation.md`（保留 `trigger: always_on` frontmatter）。
+- **Claude Code**：global 为 `~/.claude/CLAUDE.md`，project 为当前目录 `CLAUDE.md`（使用幂等标记块更新，不破坏已有内容）。
+- **Cursor**：当前项目 `.cursor/rules/gemlatch-delegation.mdc`（Cursor `.mdc` frontmatter 格式）。
 
 ## 2. 诊断与常用命令
 
@@ -77,23 +103,27 @@ gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.0, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.1, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
-  Hint: Chrome 136+ requires a dedicated --user-data-dir. Launch Chrome in PowerShell: $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; & $chrome --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\gemlatch-chrome-profile" (macOS: open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"; Linux: google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile")
+  Hint: On Windows, run .\scripts\start-chrome.ps1 -CdpPort 9222. Chrome 136+ requires a dedicated --user-data-dir. Manual PowerShell launch: $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; & $chrome --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\gemlatch-chrome-profile" (macOS: open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"; Linux: google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile")
 [SKIP] gemini_tab: skipped because CDP connection failed
+[SKIP] gemini_language: skipped because CDP connection failed
 [SKIP] gemini_login: skipped because CDP connection failed
 [SKIP] gemini_input: skipped because CDP connection failed
 Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch doctor`.
 ```
 
-全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode` 与 `web_model`：
+全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.0, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.1, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
 [PASS] gemini_tab: found 'Gemini' (https://gemini.google.com/app/9f3eb000901ad530)
+[PASS] gemini_language: page lang='en-US' (English UI)
 [PASS] gemini_login: logged in (ready_state=complete)
 [PASS] gemini_input: input_ready=true, ui_mode=task, web_model=Pro, url=https://gemini.google.com/app/9f3eb000901ad530
 Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
@@ -202,3 +232,18 @@ model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard
   - Linux / macOS Bash：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)
 
 脚本会自动绕过代理检查 `/health`（不可达返回退出码 `10`）、校验目标目录是否位于 `gateway_root` 内（越界返回退出码 `11`，位于子目录且传了 `-Acceptance` 时自动填充 `--acceptance-cwd`；传入 `-AutoSwitchWorkspace` / `--auto-switch-workspace` 时支持普通派单与 `-BatchFile` / `--batch-file` 模式热切工作区）、透传 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`（默认不强制，可通过 `GEMLATCH_WEB_MODEL` 或传参指定），并在新对话冷启动超时（退出码 `1` 或 `12`）时自动重试 1 次。
+
+## 6. FAQ：为什么 Gemini 网页端会一直弹 Allow / Deny 授权窗口？如何减少弹窗？
+
+### 为什么会弹窗？
+这是 **Google Gemini Developer Mode 的原生安全机制**：
+- 声明了 `readOnlyHint: true` 的只读工具（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、`get_pending_task`）默认 **0 弹窗**自动放行；
+- 写文件工具（`safe_patch`、`rollback_last`）和执行命令工具（`scoped_exec`、`shell_exec`）会被 Gemini 网页端强制拦截并弹出 **Allow / Deny** 确认卡片；
+- **GemLatch 合规红线**：严禁通过 CDP 自动代点 Allow 或绕过安全确认卡片。
+
+### 如何合规减少弹窗？
+1. **两阶段漏斗（Recon → 一次合并施工）**：先用 `-Template recon` 让 Gemini 纯只读摸清所有路径与行号（0 弹窗），再用 `-Template build` 要求它把所有文件改动合并成 **1–2 次多文件 `safe_patch`** 一次性提交，而不是改一个文件弹一次。
+2. **用 `-Acceptance` 服务端验收门替代对话内跑命令**：把 `cargo check` / `cargo test` / `pytest` 等放进 `--acceptance`（或 `-Acceptance`），由网关在 `report_task_done` 后直接在本地执行并打回报错，省掉 Gemini 在对话里反复调用 `scoped_exec` 的弹窗。
+3. **按需使用 Gemini 原生“本对话始终允许”选项**：在可信仓库中，若 Gemini 网页端官方弹窗提供了类似“本对话始终允许”的原生勾选/选项，可由用户本人按需手动开启。
+
+> **重要澄清**：`--unrestricted-fs`（自由模式）**仅放开跨目录/跨盘路径边界**，**不会**关闭或减少 Gemini 网页端的 Allow / Deny 确认卡片。

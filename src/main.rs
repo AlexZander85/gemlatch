@@ -10,6 +10,7 @@ use gemlatch::delegate::{
     run_task_submit, run_workspace_get, run_workspace_set,
 };
 use gemlatch::guard::ExecutionGuard;
+use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
 use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
 use tokio_util::sync::CancellationToken;
 
@@ -265,6 +266,22 @@ async fn main() {
                 skip_cdp: args.skip_cdp,
             })
             .await;
+            std::process::exit(code);
+        }
+        Some(Commands::InstallRule(args)) => {
+            let code = run_install_rule(InstallRuleOptions {
+                agent: args.agent,
+                mention: args.mention,
+                lang: args.lang,
+                scope: args.scope,
+                project_dir: args.project_dir,
+                dispatch_script: args.dispatch_script,
+                ui_mode: args.ui_mode,
+                web_model: args.web_model,
+                output: args.output,
+                dry_run: args.dry_run,
+                force: args.force,
+            });
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {

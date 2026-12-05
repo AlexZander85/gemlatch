@@ -1,14 +1,21 @@
 ---
 trigger: always_on
-description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via GemLatch v0.4."
+description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via GemLatch."
 ---
-# GemLatch v0.4 Token-Saving 5-Rule Delegation Template
+# GemLatch Token-Saving 5-Rule Delegation Template
 
-> **How to use**:
-> - **Antigravity**: When copying to `~/.gemini/config/rules/`, **keep the top YAML frontmatter** (otherwise it is silently ignored); or place directly into `~/.gemini/config/GEMINI.md` without frontmatter.
-> - **Claude Code**: Strip the top YAML frontmatter when pasting into `CLAUDE.md`.
+> **One-command install (recommended)**: Run from your GemLatch root directory:
+> ```bash
+> gemlatch install-rule --agent antigravity --mention <YourAppName>
+> ```
+> Also supports `--agent claude` and `--agent cursor`, automatically writing to the target rule location with the resolved `<GEMLATCH_DIR>` absolute path and app name.
+>
+> **Manual install**:
+> - **Antigravity**: When copying to `~/.gemini/config/rules/gemlatch-delegation.md`, **keep the top YAML frontmatter** (otherwise it is silently ignored); or place directly into `~/.gemini/config/GEMINI.md` without frontmatter.
+> - **Claude Code**: Strip the top YAML frontmatter when pasting into `~/.claude/CLAUDE.md` or project `CLAUDE.md`.
 > - **Cursor**: Save as `.cursor/rules/gemlatch-delegation.mdc` and adjust the frontmatter to Cursor's format (e.g. `alwaysApply: true`).
-> Adjust the dispatch script path, `-Mention` / `--mention` name, and `--ui-mode` / `--web-model` gates as needed.
+>
+> **Global rule path warning**: When used as a global rule across projects, **you must replace `<GEMLATCH_DIR>` with the actual absolute path** to your GemLatch folder; otherwise switching to another repository will fail to locate the script. Adjust `-Mention` / `--mention` and `-UiMode` / `-WebModel` gates as needed.
 
 ## 1. Turn Threshold (Direct Execution vs. Delegation)
 
@@ -23,27 +30,39 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 1. **Phase 1 (Read-Only Recon)**: Pass `-Template recon` (`--template recon`) so Gemini Web uses only `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` to map exact paths, line numbers, and edge cases with zero Allow popups.
 2. **Phase 2 (Targeted Implementation)**: Pass `-Template build` (or `test`) with `-Acceptance` server-side acceptance commands. Instruct Gemini Web to batch edits into minimal `safe_patch` calls to minimize Allow/Deny prompts; if local acceptance fails, GemLatch automatically bounces the error back to Gemini Web until it passes or exhausts retries.
 
-## 3. Single-Turn Dispatch
+## 3. Single-Turn Write + Dispatch (No Split Turns, No Polling)
 
-Combine writing the UTF-8 task file (or inline `-TaskText` / `--task-text`) and running the dispatch script into **one command** (0 orchestrator tokens spent while waiting):
+Combine writing the UTF-8 task file and running the dispatch script into **one shell command** (0 orchestrator tokens spent while waiting; **never** split file creation and dispatch into separate turns, and **never** poll in the background):
 
 ```powershell
-# Windows (PowerShell): recon / build + acceptance gate + cross-review + fallback models (adjust -WebModel to models available in your account, or omit to not enforce)
-./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/task.md -TargetDir (Get-Location).Path -Mode new -Template recon -Mention gemlatch -UiMode task -WebModel "Pro,Thinking"
+# Windows (PowerShell): write task file and dispatch via absolute path in one command
+$taskFile = Join-Path (Get-Location).Path '.gemlatch\task.md'
+New-Item -ItemType Directory -Path (Split-Path $taskFile) -Force | Out-Null
+[IO.File]::WriteAllText($taskFile, @'
+# Task Goal
+...
+'@, [Text.UTF8Encoding]::new($false))
+& "<GEMLATCH_DIR>\examples\dispatch-delegate.ps1" -TaskFile $taskFile -TargetDir (Get-Location).Path -Mode new -Template recon -Mention <YourAppName> -AutoSwitchWorkspace -UiMode task -WebModel "Pro,Thinking"
 
-./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/build.md -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance "preset:cargo_check","cargo test --locked" -CrossReview -FailOnReviewBlocker -WebModel "Pro,Thinking"
+# Build + acceptance gate + cross-review + fallback models (adjust -WebModel to models available in your account, or omit to not enforce)
+& "<GEMLATCH_DIR>\examples\dispatch-delegate.ps1" -TaskFile .gemlatch\build.md -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance "preset:cargo_check","cargo test --locked" -CrossReview -FailOnReviewBlocker -Mention <YourAppName> -AutoSwitchWorkspace -UiMode task -WebModel "Pro,Thinking"
 
 # Sequential batch queue (wakes orchestrator only once when all finish)
-./examples/dispatch-delegate.ps1 -BatchFile .gemlatch/batch.json -StopOnError -WebModel "Pro,Thinking"
+& "<GEMLATCH_DIR>\examples\dispatch-delegate.ps1" -BatchFile .gemlatch\batch.json -StopOnError -Mention <YourAppName> -WebModel "Pro,Thinking"
 ```
 
 ```bash
-# macOS / Linux (Bash)
-./examples/dispatch-delegate.sh --task-file .gemlatch/task.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --cross-review --fail-on-review-blocker --mention gemlatch --ui-mode task --web-model "Pro,Thinking"
+# macOS / Linux (Bash): heredoc write + dispatch in one command
+mkdir -p .gemlatch
+cat <<'EOF' > .gemlatch/task.md
+# Task Goal
+...
+EOF
+"<GEMLATCH_DIR>/examples/dispatch-delegate.sh" --task-file .gemlatch/task.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --cross-review --fail-on-review-blocker --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
 ```
 
 - Pass `-Mode continue` / `--mode continue` on rework rounds to reuse the active chat tab without `@`-mentioning again.
-- Cross-project dispatch: if `outside_gateway_root` (exit code `11`) is returned, pass `-AutoSwitchWorkspace` / `--auto-switch-workspace` (forwards `--workspace` to hot-switch the idle gateway) or start the gateway with explicit `--unrestricted-fs`; never bypass checks silently.
+- Cross-project dispatch: `-AutoSwitchWorkspace` / `--auto-switch-workspace` forwards `--workspace` to hot-switch the idle gateway, or start the gateway with explicit `--unrestricted-fs`; never bypass checks silently.
 
 ## 4. Layered Verification & 2-Round Circuit Breaker
 
@@ -51,7 +70,7 @@ Combine writing the UTF-8 task file (or inline `-TaskText` / `--task-text`) and 
 2. **Use `-CrossReview` for high-risk changes**: Prefer `--cross-review --fail-on-review-blocker` to have a second read-only session inspect the diff instead of reading large diffs in the orchestrator.
 3. **2-round circuit breaker**: Cap rework for any subtask at `2` rounds; if round 2 still fails acceptance, stop delegating and finish locally.
 
-## 5. Exit Codes & Allow Card Compliance Red Lines
+## 5. Exit Codes, Quota Protection & Allow Card Red Lines
 
 | Exit Code | Status | Action |
 | :---: | :--- | :--- |
@@ -63,10 +82,12 @@ Combine writing the UTF-8 task file (or inline `-TaskText` / `--task-text`) and 
 | `5` | `timed_out` | Split task smaller or increase script `-TimeoutSec` / `--timeout-sec` (native CLI `--timeout-sec`) |
 | `6` | `cancelled` | Task was cancelled (`task cancel` or Ctrl+C) |
 | `7` | `completed_unreported` | Web stopped generating without `report_task_done`; inspect `web_reply_excerpt` or follow up via `-Mode continue` / `--mode continue` (native CLI `--continue`) |
-| `10` | `gateway_unreachable` | Check that gateway is running with `--enable-delegate` |
-| `11` | `workspace_conflict` / `outside_gateway_root` | Check active task lock (`--force`) or pass `-AutoSwitchWorkspace` |
-| `12` | `cdp_unavailable` | Check Chrome `--remote-debugging-port=9222` and login state |
-| `13` | `gate_mismatch` | Check active Gemini Web `--ui-mode` or `--web-model` |
-| `14` | `review_rejected` | `--cross-review` found `BLOCKER` or `CHANGES_REQUESTED`; rework from `review` |
+| `10` | `gateway_unreachable` | **Stop immediately! Never fall back to burning host tokens on large tasks** — ask the user to start the Mode 2 gateway (`start-delegate.bat` or `start.ps1 -EnableDelegate`) |
+| `11` | `workspace_conflict` / `outside_gateway_root` | Check active task lock (`-Force` / `--force`) or pass `-AutoSwitchWorkspace` / `--auto-switch-workspace` |
+| `12` | `cdp_unavailable` | Check Chrome `--remote-debugging-port=9222` (on Windows run `scripts\start-chrome.ps1`) and login state |
+| `13` | `gate_mismatch` | Check active Gemini Web `-UiMode` / `--ui-mode` or `-WebModel` / `--web-model` |
+| `14` | `review_rejected` | `-CrossReview` / `--cross-review` found `BLOCKER` or `CHANGES_REQUESTED`; rework from `review` |
 
-> **Allow Card & Security Red Lines**: **Never auto-click or bypass Allow/Deny cards**, never bypass Google login or captcha prompts, and never print `secret.key` or full private MCP URLs. Compliant efficiency practices: keep `recon`/`review` read-only (0 popups), batch writes into 1–2 multi-file `safe_patch` calls, fold tests into `--acceptance` server-side gates, and optionally use Gemini Web's native per-conversation allow toggle if offered in the UI.
+> **Exit Code `10` Stop-and-Notify Rule**: If dispatch returns exit code `10` (`gateway_unreachable` or `delegate_disabled`), **never fall back to executing heavy reading or multi-file edits on the host agent**; stop immediately and ask the user to start the Mode 2 gateway (`start-delegate.bat` or `scripts/start.ps1 -EnableDelegate`).
+>
+> **Allow Card & Security Red Lines**: **Never auto-click or bypass Allow/Deny cards**, never bypass Google login or captcha prompts, and never print `secret.key` or full private MCP URLs. Compliant efficiency practices: keep `recon`/`review` read-only (0 popups), batch writes into 1–2 multi-file `safe_patch` calls, fold tests into `-Acceptance` server-side gates, and optionally use Gemini Web's native per-conversation allow toggle if offered in the UI.

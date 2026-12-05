@@ -125,6 +125,8 @@ impl DomSelectors {
 pub struct PageProbe {
     pub url: String,
     #[serde(default)]
+    pub page_lang: Option<String>,
+    #[serde(default)]
     pub ready_state: String,
     pub logged_in: bool,
     pub login_redirect: bool,
@@ -261,6 +263,7 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
             }}
             return {{
                 url,
+                page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
                 ready_state: document.readyState || '',
                 logged_in: !loginRedirect && !!input,
                 login_redirect: loginRedirect,

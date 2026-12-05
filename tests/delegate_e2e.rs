@@ -125,6 +125,7 @@ enum MockMode {
     CrossReviewApprove,
     CrossReviewBlocker,
     WrongModeChatNeon,
+    DoctorLanguage(&'static str),
     LoginRedirect,
     ApprovalCard,
     TimeoutGenerating,
@@ -321,6 +322,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::RedirectToSpecificChat
                                         | MockMode::CrossReviewApprove
                                         | MockMode::CrossReviewBlocker
+                                        | MockMode::DoctorLanguage(_)
                                         | MockMode::WrongModeChatNeon => {
                                             (false, false, false, 0, 0)
                                         }
@@ -360,7 +362,7 @@ async fn spawn_mock_chrome(
                                 } else {
                                     "https://gemini.google.com/app/session123"
                                 };
-                                json!({
+                                let mut probe = json!({
                                     "url": page_url,
                                     "ready_state": "complete",
                                     "logged_in": !login_redirect,
@@ -375,7 +377,12 @@ async fn spawn_mock_chrome(
                                     "last_reply_preview": "",
                                     "ui_mode": ui_mode,
                                     "web_model": web_model
-                                })
+                                });
+                                if let MockMode::DoctorLanguage(lang) = &mode {
+                                    assert!(expr.contains("document.documentElement.lang"));
+                                    probe["page_lang"] = json!(lang);
+                                }
+                                probe
                             } else if expr.contains("const out = [];")
                                 && expr.contains("seen.add(label)")
                             {
@@ -1413,14 +1420,34 @@ async fn doctor_subcommand_reports_all_states_and_formats() {
     assert_eq!(skip_out.status.code(), Some(0));
     let skip_json: Value = serde_json::from_slice(&skip_out.stdout).unwrap();
     assert_eq!(skip_json["ok"], true);
-    assert!(
-        skip_json["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["name"] != "gateway")
-            .all(|c| c["status"] == "skip")
-    );
+    let skip_checks = skip_json["checks"].as_array().unwrap();
+    let gateway = skip_checks.iter().find(|c| c["name"] == "gateway").unwrap();
+    assert_eq!(gateway["status"], "pass");
+    let tunnel = skip_checks.iter().find(|c| c["name"] == "tunnel").unwrap();
+    match tunnel["status"].as_str() {
+        Some("pass") => assert_eq!(skip_json["tunnel"]["active"], true),
+        Some("warn") => {
+            assert!(skip_json.get("tunnel").is_none());
+            assert!(
+                tunnel["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("public HTTPS tunnel")
+            );
+        }
+        status => panic!("unexpected tunnel status: {status:?}"),
+    }
+    for name in [
+        "delegate_mode",
+        "cdp_connection",
+        "gemini_tab",
+        "gemini_language",
+        "gemini_login",
+        "gemini_input",
+    ] {
+        let check = skip_checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(check["status"], "skip", "{name}");
+    }
 
     // 5. Text format output includes [PASS], [FAIL], and Hint:.
     let text_out = run_cli(vec![
@@ -1438,4 +1465,141 @@ async fn doctor_subcommand_reports_all_states_and_formats() {
     assert!(text_str.contains("[PASS] gateway:"));
     assert!(text_str.contains("[FAIL] cdp_connection:"));
     assert!(text_str.contains("Hint:"));
+}
+
+#[tokio::test]
+async fn doctor_reports_gemini_language_without_failing_on_non_english_ui() {
+    let gw = GatewayGuard::spawn(true).await;
+    for (lang, expected) in [("en-US", "pass"), ("zh-CN", "warn")] {
+        let (cdp_port, _) =
+            spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::DoctorLanguage(lang)).await;
+        let args = vec![
+            "doctor".into(),
+            "--port".into(),
+            gw.port.to_string(),
+            "--cdp-port".into(),
+            cdp_port.to_string(),
+        ];
+        let mut json_args = args.clone();
+        json_args.extend(["--format".into(), "json".into()]);
+        let output = run_cli(json_args).await;
+        assert_eq!(output.status.code(), Some(0));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["cdp"]["probe"]["page_lang"], lang);
+        let language = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "gemini_language")
+            .unwrap();
+        assert_eq!(language["status"], expected);
+        assert!(language["detail"].as_str().unwrap().contains(lang));
+        if expected == "warn" {
+            assert!(
+                language["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("</> Developer Mode")
+            );
+            let output = run_cli(args).await;
+            assert_eq!(output.status.code(), Some(0));
+            let text = String::from_utf8(output.stdout).unwrap();
+            let warnings = text
+                .lines()
+                .filter(|line| line.starts_with("[WARN] "))
+                .count();
+            assert!(warnings >= 1);
+            assert!(text.contains("[WARN] gemini_language:"));
+            assert!(text.contains("Summary: all required checks passed"));
+            assert!(text.contains(&format!("warnings={warnings}).")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn doctor_detects_live_tunnel_metadata_in_mode_one() {
+    let gw = GatewayGuard::spawn(false).await;
+    let dir = TempDir::new().unwrap();
+    let runtime = dir.path().join(".runtime");
+    fs::create_dir(&runtime).unwrap();
+    let metadata = json!({
+        "Tunnel": {
+            "Id": std::process::id(),
+            "Provider": "cloudflared",
+            "Domain": "https://tunnel.example.test/some/path?unused=yes",
+        },
+    });
+    fs::write(runtime.join("processes.json"), metadata.to_string()).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+        .current_dir(dir.path())
+        .args(["doctor", "--skip-cdp", "--format", "json", "--port"])
+        .arg(gw.port.to_string())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    let tunnel_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "tunnel")
+        .unwrap();
+    assert_eq!(tunnel_check["status"], "pass");
+    let tunnel = &report["tunnel"];
+    assert_eq!(tunnel["active"], true);
+    match tunnel["source"].as_str() {
+        Some("runtime_state") => {
+            assert_eq!(tunnel["provider"], "cloudflared");
+            assert_eq!(tunnel["public_origin"], "https://tunnel.example.test");
+        }
+        // An existing local ngrok instance has priority over runtime metadata.
+        Some("ngrok_api") => assert_eq!(tunnel["provider"], "ngrok"),
+        source => panic!("unexpected tunnel source: {source:?}"),
+    }
+}
+
+#[tokio::test]
+async fn install_rule_dry_run_and_output_install_the_same_rule() {
+    let dir = TempDir::new().unwrap();
+    let output_dir = dir.path().join("editor rules");
+    let target = output_dir.join("delegation.mdc");
+    let (script_name, mention_flag) = if cfg!(windows) {
+        ("dispatch-delegate.ps1", "-Mention")
+    } else {
+        ("dispatch-delegate.sh", "--mention")
+    };
+    let script = dir.path().join(script_name);
+    fs::write(&script, "").unwrap();
+    let args = vec![
+        "install-rule".into(),
+        "--agent".into(),
+        "cursor".into(),
+        "--lang".into(),
+        "en".into(),
+        "--mention".into(),
+        "@MY".into(),
+        "--dispatch-script".into(),
+        script.display().to_string(),
+        "--output".into(),
+        target.display().to_string(),
+    ];
+    let mut dry_args = args.clone();
+    dry_args.push("--dry-run".into());
+    let dry_run = run_cli(dry_args).await;
+    assert_eq!(dry_run.status.code(), Some(0));
+    assert!(!output_dir.exists());
+    let dry_text = String::from_utf8(dry_run.stdout).unwrap();
+    let target_line = format!("Target: {}\n\n", target.display());
+    let rendered = dry_text.strip_prefix(&target_line).unwrap();
+    assert!(rendered.starts_with("---\ndescription:"));
+    assert!(rendered.contains("alwaysApply: true"));
+    assert!(rendered.contains(script.to_str().unwrap()));
+    assert!(rendered.contains(&format!("{mention_flag} 'MY'")));
+
+    let install = run_cli(args).await;
+    assert_eq!(install.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(target).unwrap(), rendered);
 }

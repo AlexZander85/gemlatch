@@ -35,7 +35,7 @@ Produces `target/release/gemlatch.exe` (Windows) or `target/release/gemlatch` (L
 
 | Directory | Audience & Role | Files |
 |---|---|---|
-| `scripts/` | **Daily gateway & tunnel operations (Windows)** — run directly by the user | `start.bat`, `start.ps1`, `stop.ps1`, `rotate-key.ps1`, `verify-public.ps1`, `e2e-verify.ps1` |
+| `scripts/` | **Daily gateway & tunnel operations (Windows)** — run directly by the user | `start.bat`, `start-delegate.bat`, `start.ps1`, `start-chrome.ps1`, `stop.ps1`, `rotate-key.ps1`, `verify-public.ps1`, `e2e-verify.ps1` |
 | `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `dispatch-delegate.ps1`, `dispatch-delegate.sh`, `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
 
 Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
@@ -44,7 +44,9 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, 
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, -Tunnel auto: prefers ngrok, else cloudflared)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (add -NgrokDomain <domain> for static URL)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto; or double-click start-delegate.bat)
+.\scripts\start-chrome.ps1                                                       # Launch Chrome 136+ with CDP 9222 and dedicated profile
+.\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)
 .\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (keeps previous tunnel provider/domain)
@@ -80,6 +82,7 @@ For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, 
 
 - **Cloudflare Quick Tunnel rate limits & conflicts**: free Quick Tunnels issue a new `*.trycloudflare.com` hostname on every restart and may hit `HTTP 429` when restarted rapidly. Prefer **ngrok's free static domain** or a **Cloudflare Named Tunnel** (`https://mcp.yourdomain.com/mcp/<key>`). Quick Tunnel also fails if `~/.cloudflared/config.yml` or `config.yaml` exists; `scripts/start.ps1` detects this and aborts without editing your config.
 - **Target repo `.gitignore`**: add `.mcp-trash/` to your target workspace's `.gitignore` so snapshots and `state.json` stay local.
+- **Frequent Allow / Deny popups in Gemini Web**: see the [Allow / Deny popup FAQ in delegate-guide.md](delegate-guide.md#6-faq为什么-gemini-网页端会一直弹-allow--deny-授权窗口如何减少弹窗) for why Google Developer Mode prompts on writes and how to minimize popups compliantly.
 
 ## Testing & Verification
 

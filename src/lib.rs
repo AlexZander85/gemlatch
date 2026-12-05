@@ -4,6 +4,7 @@ pub mod exec;
 pub mod gemini_dom;
 pub mod git_diff;
 pub mod guard;
+pub mod install_rule;
 pub mod local_http;
 pub mod process;
 mod read_output;

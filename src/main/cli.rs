@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
+use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleScope};
 use gemlatch::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
 };
@@ -62,8 +63,43 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
-    /// Run a one-command diagnostic check of the local gateway, delegate mode, Chrome CDP, and Gemini Web readiness.
+    /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
+    /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
+    InstallRule(InstallRuleArgs),
+}
+
+#[derive(Args)]
+pub(super) struct InstallRuleArgs {
+    #[arg(long, value_enum)]
+    pub(super) agent: RuleAgent,
+    /// Gemini Web tool mention, with or without a leading @.
+    #[arg(long, default_value = "gemlatch")]
+    pub(super) mention: String,
+    #[arg(long, value_enum, default_value = "zh")]
+    pub(super) lang: RuleLanguage,
+    /// Defaults to global for Antigravity and Claude Code, project for Cursor.
+    #[arg(long, value_enum)]
+    pub(super) scope: Option<RuleScope>,
+    /// Project directory for project scope (defaults to the working directory).
+    #[arg(long)]
+    pub(super) project_dir: Option<PathBuf>,
+    /// Path to the dispatch script (auto-detected alongside the executable or in the source tree).
+    #[arg(long)]
+    pub(super) dispatch_script: Option<PathBuf>,
+    #[arg(long)]
+    pub(super) ui_mode: Option<String>,
+    #[arg(long)]
+    pub(super) web_model: Option<String>,
+    /// Override the destination file.
+    #[arg(long)]
+    pub(super) output: Option<PathBuf>,
+    /// Print the destination and rendered rule without writing.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+    /// Overwrite an existing Antigravity or Cursor rule.
+    #[arg(long)]
+    pub(super) force: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -86,7 +122,7 @@ pub(super) struct DoctorArgs {
     /// Output format on stdout.
     #[arg(long, value_enum, default_value_t = DoctorCliFormat::Text)]
     pub(super) format: DoctorCliFormat,
-    /// Skip delegate and Chrome CDP checks (verify Mode 1 local gateway only).
+    /// Skip delegate and Chrome CDP checks (verify the Mode 1 gateway and tunnel).
     #[arg(long)]
     pub(super) skip_cdp: bool,
 }
