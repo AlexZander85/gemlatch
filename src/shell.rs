@@ -20,16 +20,21 @@ pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
 /// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
-    #[default]
     #[serde(rename = "powershell", alias = "power_shell", alias = "PowerShell")]
     PowerShell,
     #[serde(alias = "Cmd", alias = "CMD")]
     Cmd,
     #[serde(alias = "Sh", alias = "SH")]
     Sh,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self::platform_default()
+    }
 }
 
 impl Shell {
@@ -368,7 +373,7 @@ mod tests {
 
     #[test]
     fn shell_deserialization_and_schema() {
-        assert_eq!(Shell::default(), Shell::PowerShell);
+        assert_eq!(Shell::default(), Shell::platform_default());
         assert_eq!(
             serde_json::from_str::<Shell>("\"powershell\"").unwrap(),
             Shell::PowerShell
