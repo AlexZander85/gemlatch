@@ -104,33 +104,38 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
         RuleAgent::Cursor => RuleScope::Project,
         RuleAgent::Antigravity | RuleAgent::Claude => RuleScope::Global,
     });
-    let (base, relative) = match scope {
-        RuleScope::Global => {
-            let relative = match opts.agent {
-                RuleAgent::Antigravity => ".gemini/config/rules/gemlatch-delegation.md",
-                RuleAgent::Claude => ".claude/CLAUDE.md",
-                RuleAgent::Cursor => {
-                    return Err(io::Error::other(
-                        "Cursor rules are project-scoped under .cursor/rules/. Use --scope project or pass --output <path>.",
-                    ));
-                }
-            };
-            (home_dir()?, relative)
-        }
+    Ok(match scope {
+        RuleScope::Global => match opts.agent {
+            RuleAgent::Antigravity => home_dir()?
+                .join(".gemini")
+                .join("config")
+                .join("rules")
+                .join("gemlatch-delegation.md"),
+            RuleAgent::Claude => home_dir()?.join(".claude").join("CLAUDE.md"),
+            RuleAgent::Cursor => {
+                return Err(io::Error::other(
+                    "Cursor rules are project-scoped under .cursor/rules/. Use --scope project or pass --output <path>.",
+                ));
+            }
+        },
         RuleScope::Project => {
-            let relative = match opts.agent {
-                RuleAgent::Antigravity => ".agents/rules/gemlatch-delegation.md",
-                RuleAgent::Claude => "CLAUDE.md",
-                RuleAgent::Cursor => ".cursor/rules/gemlatch-delegation.mdc",
-            };
             let base = match &opts.project_dir {
                 Some(path) => absolute(path)?,
                 None => env::current_dir()?,
             };
-            (base, relative)
+            match opts.agent {
+                RuleAgent::Antigravity => base
+                    .join(".agents")
+                    .join("rules")
+                    .join("gemlatch-delegation.md"),
+                RuleAgent::Claude => base.join("CLAUDE.md"),
+                RuleAgent::Cursor => base
+                    .join(".cursor")
+                    .join("rules")
+                    .join("gemlatch-delegation.mdc"),
+            }
         }
-    };
-    Ok(base.join(relative))
+    })
 }
 
 fn home_dir() -> io::Result<PathBuf> {
@@ -330,7 +335,7 @@ fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
             "-CrossReview",
             "-Mode continue",
             format!(
-                "& {script} -TaskFile $taskFile -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance 'preset:cargo_check' -Mention {mention}"
+                "& {script} -TaskFile $taskFile -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance 'preset:cargo_check' -Mention {mention} -AutoSwitchWorkspace"
             ),
         )
     } else {
@@ -340,7 +345,7 @@ fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
             "--cross-review",
             "--mode continue",
             format!(
-                "bash {script} --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention}"
+                "bash {script} --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
             ),
         )
     };
@@ -556,10 +561,19 @@ mod tests {
                         assert!(!rule.contains("trigger:"));
                     }
                 }
-                let flags = if cfg!(windows) {
+                let [
+                    task_file,
+                    mention,
+                    auto_switch_workspace,
+                    ui_mode,
+                    web_model,
+                    cross_review,
+                    acceptance,
+                ] = if cfg!(windows) {
                     [
                         "-TaskFile",
                         "-Mention",
+                        "-AutoSwitchWorkspace",
                         "-UiMode",
                         "-WebModel",
                         "-CrossReview",
@@ -569,6 +583,7 @@ mod tests {
                     [
                         "--task-file",
                         "--mention",
+                        "--auto-switch-workspace",
                         "--ui-mode",
                         "--web-model",
                         "--cross-review",
@@ -579,12 +594,11 @@ mod tests {
                     heading,
                     &shell_literal(script.to_str().unwrap()),
                     &format!(
-                        "{} 'MY' {} 'task' {} 'Pro,Thinking'",
-                        flags[1], flags[2], flags[3]
+                        "{mention} 'MY' {auto_switch_workspace} {ui_mode} 'task' {web_model} 'Pro,Thinking'"
                     ),
-                    flags[0],
-                    flags[4],
-                    flags[5],
+                    task_file,
+                    cross_review,
+                    acceptance,
                     "`<= 2`",
                     "`>= 3`",
                     "`<= 3 KiB`",
@@ -635,21 +649,55 @@ mod tests {
     }
 
     #[test]
+    fn resolves_global_destinations_with_native_separators() {
+        let dir = tempdir().unwrap();
+        let home = home_dir().unwrap();
+        for (agent, expected) in [
+            (
+                RuleAgent::Antigravity,
+                home.join(".gemini")
+                    .join("config")
+                    .join("rules")
+                    .join("gemlatch-delegation.md"),
+            ),
+            (RuleAgent::Claude, home.join(".claude").join("CLAUDE.md")),
+        ] {
+            let opts = options(agent, dir.path());
+            assert_eq!(
+                resolve_target(&opts).unwrap().as_os_str(),
+                expected.as_os_str()
+            );
+        }
+    }
+
+    #[test]
     fn resolves_project_destinations_and_cursor_override() {
         let dir = tempdir().unwrap();
         for (agent, expected) in [
             (
                 RuleAgent::Antigravity,
-                ".agents/rules/gemlatch-delegation.md",
+                dir.path()
+                    .join(".agents")
+                    .join("rules")
+                    .join("gemlatch-delegation.md"),
             ),
-            (RuleAgent::Claude, "CLAUDE.md"),
-            (RuleAgent::Cursor, ".cursor/rules/gemlatch-delegation.mdc"),
+            (RuleAgent::Claude, dir.path().join("CLAUDE.md")),
+            (
+                RuleAgent::Cursor,
+                dir.path()
+                    .join(".cursor")
+                    .join("rules")
+                    .join("gemlatch-delegation.mdc"),
+            ),
         ] {
             let mut opts = options(agent, dir.path());
             if agent != RuleAgent::Cursor {
                 opts.scope = Some(RuleScope::Project);
             }
-            assert_eq!(resolve_target(&opts).unwrap(), dir.path().join(expected));
+            assert_eq!(
+                resolve_target(&opts).unwrap().as_os_str(),
+                expected.as_os_str()
+            );
         }
         let mut opts = options(RuleAgent::Cursor, dir.path());
         opts.scope = Some(RuleScope::Global);
