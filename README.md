@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
 
@@ -73,4 +73,4 @@ Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP o
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU GPLv3 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
