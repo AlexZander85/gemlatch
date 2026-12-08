@@ -99,6 +99,10 @@ pub enum TaskTemplate {
 }
 
 impl TaskTemplate {
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Recon | Self::Review)
+    }
+
     pub fn instructions(self) -> &'static str {
         match self {
             Self::Recon => {
@@ -115,6 +119,13 @@ impl TaskTemplate {
             }
         }
     }
+}
+
+pub(crate) fn result_delimiters(nonce: &str) -> (String, String) {
+    (
+        format!("<<<GL_RESULT_{nonce}>>>"),
+        format!("<<<END_GL_RESULT_{nonce}>>>"),
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +213,8 @@ pub struct TaskRecord {
     pub acceptance_history: Vec<AcceptanceAttempt>,
     #[serde(default)]
     pub template: Option<TaskTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
     pub review_feedback: Option<String>,
@@ -278,6 +291,8 @@ pub struct FinalizeTaskRequest {
     pub risk_points: Vec<String>,
     #[serde(default)]
     pub abort_inflight: bool,
+    #[serde(default)]
+    pub approval_card: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -433,6 +448,10 @@ impl TaskBus {
             acceptance_attempts: 0,
             acceptance_history: Vec::new(),
             template: req.template,
+            nonce: req
+                .template
+                .filter(|t| t.is_read_only())
+                .map(|_| generate_nonce()),
             context_files: req.context_files,
             review_feedback: req.review_feedback,
             base_head: req.base_head,
@@ -478,20 +497,25 @@ impl TaskBus {
         let Some(index) = index else {
             return Ok(None);
         };
-        let mut changed = false;
-        let mut next_seq = guard.seq;
-        if next_data.tasks[index].status == TaskStatus::Pending {
+        let task = &mut next_data.tasks[index];
+        let pending = task.status == TaskStatus::Pending;
+        let needs_nonce =
+            task.nonce.is_none() && task.template.is_some_and(TaskTemplate::is_read_only);
+        let next_seq = guard.seq.saturating_add(1);
+        if pending || needs_nonce {
             let timestamp = now();
-            next_seq = next_seq.saturating_add(1);
-            let task = &mut next_data.tasks[index];
-            task.status = TaskStatus::Claimed;
-            task.claimed_at = Some(timestamp.clone());
+            if pending {
+                task.status = TaskStatus::Claimed;
+                task.claimed_at = Some(timestamp.clone());
+            }
+            if needs_nonce {
+                task.nonce = Some(generate_nonce());
+            }
             task.updated_at = timestamp;
             task.seq = next_seq;
-            changed = true;
         }
-        let record = next_data.tasks[index].clone();
-        if changed {
+        let record = task.clone();
+        if pending || needs_nonce {
             persist_store(&self.sandbox, &next_data)?;
             guard.data = next_data;
             guard.seq = next_seq;
@@ -751,7 +775,11 @@ impl TaskBus {
             .iter()
             .rposition(|task| task.task_id == task_id)
             .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
-        if next_data.tasks[index].status.is_terminal() {
+        let current = next_data.tasks[index].status;
+        // A browser confirmation card can be observed concurrently with an MCP report.
+        let approval_override =
+            req.approval_card && req.status == TaskStatus::NeedsHuman && current != req.status;
+        if current.is_terminal() && !approval_override {
             return Ok(next_data.tasks[index].clone());
         }
         let timestamp = now();
@@ -960,6 +988,12 @@ fn generate_task_id() -> String {
     )
 }
 
+fn generate_nonce() -> String {
+    let mut bytes = [0u8; 8];
+    rand::fill(&mut bytes);
+    format!("{:016x}", u64::from_be_bytes(bytes))
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -988,6 +1022,61 @@ mod tests {
             batch_index: None,
             force,
         }
+    }
+
+    #[test]
+    fn read_only_result_nonce_is_unique_and_survives_claim_and_reload() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut recon = sample_req("Recon", false);
+        recon.template = Some(TaskTemplate::Recon);
+        let first = bus.submit_task(recon).unwrap();
+        let nonce = first.nonce.as_deref().unwrap();
+        assert_eq!(nonce.len(), 16);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+        let claimed = bus
+            .claim_pending_task(Some(&first.task_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.nonce, first.nonce);
+        let reloaded = TaskBus::load(temp.path()).unwrap();
+        let reclaimed = reloaded
+            .claim_pending_task(Some(&first.task_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.nonce, first.nonce);
+
+        let mut review = sample_req("Review", true);
+        review.template = Some(TaskTemplate::Review);
+        let second = reloaded.submit_task(review).unwrap().nonce.unwrap();
+        assert_eq!(second.len(), 16);
+        assert_ne!(second, nonce);
+
+        let mut build = sample_req("Build", true);
+        build.template = Some(TaskTemplate::Build);
+        assert!(reloaded.submit_task(build).unwrap().nonce.is_none());
+    }
+
+    #[test]
+    fn detected_approval_card_overrides_a_concurrent_completion() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
+        for (request, expected) in [
+            (r#"{"status":"completed"}"#, TaskStatus::Completed),
+            (r#"{"status":"needs_human"}"#, TaskStatus::Completed),
+            (
+                r#"{"status":"needs_human","approval_card":true,"summary":"Allow/Deny card"}"#,
+                TaskStatus::NeedsHuman,
+            ),
+            (r#"{"status":"completed"}"#, TaskStatus::NeedsHuman),
+        ] {
+            let finalized = bus
+                .finalize_task(&id, serde_json::from_str(request).unwrap())
+                .unwrap();
+            assert_eq!(finalized.status, expected);
+        }
+        assert!(bus.active_task_id().is_none());
     }
 
     #[tokio::test]

@@ -213,8 +213,7 @@ pub(super) async fn run_cross_review(
          Instructions:\n\
          - Use ONLY read-only tools (`git_diff`, `batch_read`, `code_search`, `code_outline`) to inspect the real diff.\n\
          - Categorize every finding with `[BLOCKER]`, `[WARNING]`, or `[NIT]`.\n\
-         - In your `report_task_done` `summary`, include an explicit `VERDICT: APPROVE`, `VERDICT: CHANGES_REQUESTED`, or `VERDICT: COMMENT`.\n\
-         - Call `report_task_done` when finished."
+         - Include an explicit `VERDICT: APPROVE`, `VERDICT: CHANGES_REQUESTED`, or `VERDICT: COMMENT` in the final result."
     );
 
     let review_opts = DelegateOptions {

@@ -82,9 +82,11 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Err(LocalHttpError::Protocol(
-                "connection closed before HTTP headers completed".into(),
-            ));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before HTTP headers completed",
+            )
+            .into());
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.len() > 64 * 1024 {
@@ -121,14 +123,17 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
         while buf.len() < target {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP body completed",
+                )
+                .into());
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        let end = target.min(buf.len());
         return Ok(LocalHttpResponse {
             status,
-            body: String::from_utf8_lossy(&buf[body_start..end]).into_owned(),
+            body: String::from_utf8_lossy(&buf[body_start..target]).into_owned(),
         });
     }
 
@@ -146,8 +151,9 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        let body = try_decode_chunked(&buf[body_start..])?
-            .ok_or_else(|| LocalHttpError::Protocol("truncated chunked response".into()))?;
+        let body = try_decode_chunked(&buf[body_start..])?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked response")
+        })?;
         return Ok(LocalHttpResponse { status, body });
     }
 

@@ -7,6 +7,7 @@ use crate::shell::Shell;
 use crate::state::CommandRecord;
 use crate::task_bus::{
     AcceptanceCommandResult, AcceptanceRecordInput, ReportStatus, ReportSubmission, TaskStatus,
+    TaskTemplate, result_delimiters,
 };
 
 impl AgentTools {
@@ -29,21 +30,31 @@ impl AgentTools {
             })
             .to_string());
         };
-        let mut protocol_parts = vec![
-            "Explore with read-only tools first, batch edits into minimal safe_patch calls with verify, and call report_task_done when finished.".to_owned(),
-        ];
-        let template_instructions = task.template.map(|t| t.instructions());
-        if let Some(instr) = template_instructions {
-            protocol_parts.push(instr.to_owned());
+        let read_only = task.template.is_some_and(TaskTemplate::is_read_only);
+        let mut template_instructions = task.template.map(|t| t.instructions().to_owned());
+        if let (Some(instructions), Some(nonce)) = (&mut template_instructions, &task.nonce) {
+            let (open, close) = result_delimiters(nonce);
+            instructions.push_str(&format!(
+                "\nWrap the structured result in your final assistant message with the exact delimiters below. Put each delimiter on its own line.\n{open}\n{close}"
+            ));
         }
-        let acceptance_gate_notice = if !task.acceptance_commands.is_empty() {
+        let mut protocol_parts = vec![if read_only {
+            "Use only read-only tools and return the result in your final assistant message."
+                .to_owned()
+        } else {
+            "Explore with read-only tools first, batch edits into minimal safe_patch calls with verify, and call report_task_done when finished.".to_owned()
+        }];
+        if let Some(instr) = &template_instructions {
+            protocol_parts.push(instr.clone());
+        }
+        let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
             let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
             protocol_parts.push(notice.clone());
             Some(notice)
         } else {
             None
         };
-        Ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "has_task": true,
             "task_id": task.task_id,
             "mode": task.mode,
@@ -61,8 +72,11 @@ impl AgentTools {
             "review_feedback": task.review_feedback,
             "base_head": task.base_head,
             "protocol_reminder": protocol_parts.join("\n")
-        })
-        .to_string())
+        });
+        if let Some(nonce) = task.nonce {
+            payload["nonce"] = serde_json::Value::String(nonce);
+        }
+        Ok(payload.to_string())
     }
 
     pub async fn report_task_done(
@@ -85,8 +99,13 @@ impl AgentTools {
             .task_bus
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        let task = bus.get_task(&args.task_id)?.task;
+        if task.template.is_some_and(TaskTemplate::is_read_only) {
+            return Err(problem(
+                "Use the final response format from get_pending_task for this read-only task.",
+            ));
+        }
         if args.status == ReportStatus::Completed {
-            let task = bus.get_task(&args.task_id)?.task;
             if task.status == TaskStatus::Completed {
                 return Ok(serde_json::json!({
                     "recorded": true,

@@ -69,7 +69,25 @@ pub(super) struct FinalizeRemoteInput<'a> {
     pub(super) verification: Option<&'a str>,
     pub(super) blockers: &'a [String],
     pub(super) questions: &'a [String],
+    pub(super) risk_points: &'a [String],
     pub(super) abort_inflight: bool,
+    pub(super) approval_card: bool,
+}
+
+impl<'a> FinalizeRemoteInput<'a> {
+    pub(super) fn new(status: TaskStatus, summary: &'a str) -> Self {
+        Self {
+            status,
+            summary: Some(summary),
+            changed_files: &[],
+            verification: None,
+            blockers: &[],
+            questions: &[],
+            risk_points: &[],
+            abort_inflight: false,
+            approval_card: false,
+        }
+    }
 }
 
 pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> DelegateError {
@@ -99,9 +117,10 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         | DomError::ModelMismatch { .. }
         | DomError::ModelCandidatesMismatch { .. } => DelegateErrorKind::GateMismatch,
         DomError::Selectors(_) => DelegateErrorKind::LocalError,
-        DomError::Cdp(_) | DomError::InputNotFound | DomError::SendFailed => {
-            DelegateErrorKind::CdpUnavailable
-        }
+        DomError::Cdp(_)
+        | DomError::InputNotFound
+        | DomError::SendFailed
+        | DomError::ApprovalRequired { .. } => DelegateErrorKind::CdpUnavailable,
     };
     DelegateError::new(kind, err.to_string())
 }
@@ -239,18 +258,23 @@ pub(super) async fn finalize_remote(
     task_id: &str,
     input: FinalizeRemoteInput<'_>,
 ) -> Result<(), String> {
+    let mut payload = json!({
+        "status": input.status,
+        "summary": input.summary,
+        "changed_files": input.changed_files,
+        "verification": input.verification,
+        "blockers": input.blockers,
+        "questions": input.questions,
+        "risk_points": input.risk_points,
+        "abort_inflight": input.abort_inflight,
+    });
+    if input.approval_card {
+        payload["approval_card"] = Value::Bool(true);
+    }
     post_json::<Value>(
         port,
         &format!("/local/tasks/{task_id}/finalize"),
-        &json!({
-            "status": input.status,
-            "summary": input.summary,
-            "changed_files": input.changed_files,
-            "verification": input.verification,
-            "blockers": input.blockers,
-            "questions": input.questions,
-            "abort_inflight": input.abort_inflight,
-        }),
+        &payload,
         Duration::from_secs(3),
     )
     .await

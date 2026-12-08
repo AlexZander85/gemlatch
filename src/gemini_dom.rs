@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cdp::{CdpClient, CdpError};
-use crate::task_bus::ReportStatus;
+use crate::task_bus::{ReportStatus, result_delimiters};
 
 #[derive(Debug, Error)]
 pub enum DomError {
@@ -20,6 +20,11 @@ pub enum DomError {
     InputNotFound,
     #[error("failed to submit prompt in Gemini Web")]
     SendFailed,
+    #[error("Gemini Web is showing an Allow/Deny approval card.")]
+    ApprovalRequired {
+        url: String,
+        last_reply_preview: String,
+    },
     #[error("failed to enforce Gemini Web UI mode '{expected}' (observed: {observed:?})")]
     UiModeMismatch {
         expected: String,
@@ -137,6 +142,8 @@ pub struct PageProbe {
     pub approval_card_visible: bool,
     pub reply_count: usize,
     pub last_reply_len: usize,
+    #[serde(default)]
+    pub last_reply_fingerprint: u32,
     pub last_reply_preview: String,
     #[serde(default)]
     pub ui_mode: Option<String>,
@@ -189,18 +196,53 @@ pub fn parse_sentinel(reply_text: &str) -> Option<SentinelDone> {
     }
     last_match
 }
+
+pub(crate) fn extract_nonce_result<'a>(reply: &'a str, nonce: &str) -> Option<&'a str> {
+    let (open, close) = result_delimiters(nonce);
+    let (before, after_open) = reply.split_once(&open)?;
+    let (result, after) = after_open.split_once(&close)?;
+    let result = result.trim();
+    if result.is_empty()
+        || before.contains(&close)
+        || result.contains(&open)
+        || after.contains(&open)
+        || after.contains(&close)
+    {
+        return None;
+    }
+    Some(result)
+}
+
 const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
 };"#;
+const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
 
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
+    Ok(probe_page_inner(cdp, selectors, false).await?.0)
+}
+
+pub(crate) async fn probe_page_with_reply(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<(PageProbe, String), DomError> {
+    probe_page_inner(cdp, selectors, true).await
+}
+
+async fn probe_page_inner(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    include_reply: bool,
+) -> Result<(PageProbe, String), DomError> {
     let sel_json = serde_json::to_string(selectors).unwrap_or_else(|_| "{}".into());
+    let full_reply = if include_reply { "lastText" } else { "null" };
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
             const sel = {sel_json};
             const firstVis = (list) => {{
                 for (const q of list || []) {{
@@ -228,15 +270,10 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
-            let approvalVisible = !!firstVis(sel.approval_button);
-            if (!approvalVisible) {{
-                const buttons = Array.from(document.querySelectorAll('button')).filter(isVis);
-                const hasAllow = buttons.some(b => /^(allow|allow once|always allow|允许|仅允许这一次|始终允许)$/i.test((b.innerText || '').trim()));
-                const hasDeny = buttons.some(b => /^(deny|decline|reject|拒绝|不允许)$/i.test((b.innerText || '').trim()));
-                approvalVisible = hasAllow && hasDeny;
-            }}
+            const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
             const replies = allVis(sel.assistant_message);
-            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '').trim() : '';
+            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '') : '';
+            const trimmedText = lastText.trim();
             let uiMode = null;
             for (const q of sel.mode_button || []) {{
                 for (const b of document.querySelectorAll(q)) {{
@@ -273,15 +310,37 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
                 generating: !!stopBtn,
                 approval_card_visible: approvalVisible,
                 reply_count: replies.length,
-                last_reply_len: lastText.length,
-                last_reply_preview: lastText.slice(-240),
+                last_reply_len: trimmedText.length,
+                last_reply_fingerprint: replyFingerprint(lastText),
+                last_reply_preview: trimmedText.slice(-240),
+                last_reply: {full_reply},
                 ui_mode: uiMode,
                 web_model: webModel,
             }};
         }})()"#
     );
-    let val = cdp.eval_json(&script).await?;
-    Ok(serde_json::from_value(val).unwrap_or_default())
+    let mut val = cdp.eval_json(&script).await?;
+    let reply = match val.get_mut("last_reply").map(serde_json::Value::take) {
+        Some(serde_json::Value::String(reply)) => reply,
+        _ => String::new(),
+    };
+    let probe = serde_json::from_value(val)
+        .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
+    Ok((probe, reply))
+}
+
+pub(crate) async fn probe_unblocked_page(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<PageProbe, DomError> {
+    let probe = probe_page(cdp, selectors).await?;
+    if probe.approval_card_visible {
+        return Err(DomError::ApprovalRequired {
+            url: probe.url,
+            last_reply_preview: probe.last_reply_preview,
+        });
+    }
+    Ok(probe)
 }
 
 pub async fn read_last_reply(
@@ -295,7 +354,7 @@ pub async fn read_last_reply(
             {VISIBILITY_HELPER}
             for (const q of {sel_json}) {{
                 const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
-                if (nodes.length > 0) return (nodes[nodes.length - 1].innerText || '').trim();
+                if (nodes.length > 0) return nodes[nodes.length - 1].innerText || '';
             }}
             return '';
         }})()"#
@@ -310,7 +369,26 @@ pub async fn send_prompt(
     mention: Option<&str>,
     text: &str,
 ) -> Result<(), DomError> {
-    let _ = cdp.bring_to_front().await;
+    send_prompt_with_attempts(cdp, selectors, mention, text, 2).await
+}
+
+pub(crate) async fn send_follow_up(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    text: &str,
+) -> Result<(), DomError> {
+    send_prompt_with_attempts(cdp, selectors, None, text, 1).await
+}
+
+async fn send_prompt_with_attempts(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    mention: Option<&str>,
+    text: &str,
+    attempts: usize,
+) -> Result<(), DomError> {
+    probe_unblocked_page(cdp, selectors).await?;
+    cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
@@ -330,7 +408,7 @@ pub async fn send_prompt(
         }
         if !clicked {
             // Never press Enter here: submitting an incomplete @mention sends a stray chat turn.
-            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            cdp.press_key("Escape", "Escape", 27).await?;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         cdp.insert_text(" ").await?;
@@ -348,23 +426,26 @@ pub async fn send_prompt(
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    for attempt in 0..2 {
+    for attempt in 0..attempts {
+        probe_unblocked_page(cdp, selectors).await?;
         let clicked = click_send_button(cdp, selectors).await?;
         if !clicked {
-            let _ = cdp.press_key("Enter", "Enter", 13).await;
+            cdp.press_key("Enter", "Enter", 13).await?;
         }
         // Poll up to 3s for either Quill clearing the input or Stop button appearing.
         let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < confirm_deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if input_is_empty(cdp, selectors).await.unwrap_or(false)
-                || probe_page(cdp, selectors).await.is_ok_and(|p| p.generating)
+            // A lost observation leaves the first submit ambiguous. Propagate it
+            // before the normal no-acknowledgement retry can submit again.
+            if probe_unblocked_page(cdp, selectors).await?.generating
+                || input_is_empty(cdp, selectors).await?
             {
                 return Ok(());
             }
         }
-        if attempt == 0 {
-            let _ = focus_input(cdp, selectors).await;
+        if attempt + 1 < attempts {
+            focus_input(cdp, selectors).await?;
         }
     }
     Err(DomError::SendFailed)
@@ -430,7 +511,10 @@ async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<
             return false;
         }})()"#
     );
-    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+    cdp.eval_json(&script)
+        .await?
+        .as_bool()
+        .ok_or_else(|| CdpError::Protocol("invalid send button response".into()).into())
 }
 
 async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
@@ -446,7 +530,10 @@ async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<boo
             return false;
         }})()"#
     );
-    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+    cdp.eval_json(&script)
+        .await?
+        .as_bool()
+        .ok_or_else(|| CdpError::Protocol("invalid input confirmation response".into()).into())
 }
 
 fn normalized_tokens(text: &str) -> Vec<String> {
@@ -590,30 +677,30 @@ pub async fn ensure_ui_mode(
     selectors: &DomSelectors,
     expected_mode: &str,
 ) -> Result<String, DomError> {
-    let initial = probe_page(cdp, selectors).await?;
+    let initial = probe_unblocked_page(cdp, selectors).await?;
     if ui_mode_matches(initial.ui_mode.as_deref(), expected_mode) {
         return Ok(initial.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
     }
-    let _ = cdp.bring_to_front().await;
+    cdp.bring_to_front().await?;
     for attempt in 0..2 {
         let dom_click = attempt == 1;
         if let Some((x, y)) =
             locate_mode_button_point(cdp, selectors, expected_mode, dom_click).await?
             && !dom_click
         {
-            let _ = cdp.mouse_click(x, y).await;
+            cdp.mouse_click(x, y).await?;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let probe = probe_page(cdp, selectors).await?;
+            let probe = probe_unblocked_page(cdp, selectors).await?;
             if ui_mode_matches(probe.ui_mode.as_deref(), expected_mode) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 return Ok(probe.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
             }
         }
     }
-    let final_probe = probe_page(cdp, selectors).await?;
+    let final_probe = probe_unblocked_page(cdp, selectors).await?;
     Err(DomError::UiModeMismatch {
         expected: expected_mode.to_owned(),
         observed: final_probe.ui_mode,
@@ -625,19 +712,19 @@ pub async fn ensure_web_model(
     selectors: &DomSelectors,
     expected_model: &str,
 ) -> Result<String, DomError> {
-    let initial = probe_page(cdp, selectors).await?;
+    let initial = probe_unblocked_page(cdp, selectors).await?;
     if web_model_matches(initial.web_model.as_deref(), expected_model) {
         return Ok(initial
             .web_model
             .unwrap_or_else(|| expected_model.to_owned()));
     }
-    let _ = cdp.bring_to_front().await;
+    cdp.bring_to_front().await?;
     for attempt in 0..2 {
         let dom_click = attempt == 1;
         if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
             && !dom_click
         {
-            let _ = cdp.mouse_click(px, py).await;
+            cdp.mouse_click(px, py).await?;
         }
         // Poll up to 2.5s for the model dropdown option to become visible.
         let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
@@ -648,7 +735,7 @@ pub async fn ensure_web_model(
                 locate_model_option_point(cdp, selectors, expected_model, dom_click).await?
             {
                 if !dom_click {
-                    let _ = cdp.mouse_click(ox, oy).await;
+                    cdp.mouse_click(ox, oy).await?;
                 }
                 clicked_option = true;
                 break;
@@ -658,17 +745,17 @@ pub async fn ensure_web_model(
             let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
             while tokio::time::Instant::now() < verify_deadline {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                let probe = probe_page(cdp, selectors).await?;
+                let probe = probe_unblocked_page(cdp, selectors).await?;
                 if web_model_matches(probe.web_model.as_deref(), expected_model) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     return Ok(probe.web_model.unwrap_or_else(|| expected_model.to_owned()));
                 }
             }
         }
-        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        cdp.press_key("Escape", "Escape", 27).await?;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    let final_probe = probe_page(cdp, selectors).await?;
+    let final_probe = probe_unblocked_page(cdp, selectors).await?;
     Err(DomError::ModelMismatch {
         expected: expected_model.to_owned(),
         observed: final_probe.web_model,
@@ -730,18 +817,18 @@ pub async fn ensure_web_model_candidates(
     let Some(first) = candidates.first() else {
         return Ok(String::new());
     };
-    let initial = probe_page(cdp, selectors).await?;
+    let initial = probe_unblocked_page(cdp, selectors).await?;
     if web_model_matches(initial.web_model.as_deref(), first) {
         return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
     }
-    let _ = cdp.bring_to_front().await;
+    cdp.bring_to_front().await?;
     let mut last_available = Vec::new();
     for attempt in 0..2 {
         let dom_click = attempt == 1;
         if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
             && !dom_click
         {
-            let _ = cdp.mouse_click(px, py).await;
+            cdp.mouse_click(px, py).await?;
         }
         let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         let mut available = Vec::new();
@@ -760,22 +847,22 @@ pub async fn ensure_web_model_candidates(
                 locate_model_option_point(cdp, selectors, chosen, dom_click).await?
         {
             if !dom_click {
-                let _ = cdp.mouse_click(ox, oy).await;
+                cdp.mouse_click(ox, oy).await?;
             }
             let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
             while tokio::time::Instant::now() < verify_deadline {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                let probe = probe_page(cdp, selectors).await?;
+                let probe = probe_unblocked_page(cdp, selectors).await?;
                 if web_model_matches(probe.web_model.as_deref(), chosen) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
                 }
             }
         }
-        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        cdp.press_key("Escape", "Escape", 27).await?;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    let final_probe = probe_page(cdp, selectors).await?;
+    let final_probe = probe_unblocked_page(cdp, selectors).await?;
     Err(DomError::ModelCandidatesMismatch {
         requested: candidates.to_vec(),
         available: last_available,
@@ -810,6 +897,29 @@ mod tests {
         assert_eq!(parsed.status, ReportStatus::Completed);
         assert_eq!(parsed.summary, "Real");
         assert_eq!(parsed.risk_points, vec!["r1"]);
+    }
+
+    #[test]
+    fn nonce_result_requires_an_exact_ordered_pair_and_nonempty_content() {
+        let nonce = "9ca1047b3875d62e";
+        let (open, close) = result_delimiters(nonce);
+        let reply = format!("Start\n{open}\n# Findings\nsrc/lib.rs:12\n{close}\nEnd");
+        assert_eq!(
+            extract_nonce_result(&reply, nonce),
+            Some("# Findings\nsrc/lib.rs:12")
+        );
+        for invalid in [
+            format!("{close} findings {open}"),
+            format!("{open} findings"),
+            format!("{open} \n {close}"),
+            format!("{open} {open} findings {close}"),
+            format!("{close} {open} findings {close}"),
+            format!("{open} findings {close} {close}"),
+            format!("{open} findings {close} {open}"),
+            reply.replace("9ca1047b3875d62e", "9ca1047b3875d62f"),
+        ] {
+            assert_eq!(extract_nonce_result(&invalid, nonce), None, "{invalid}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 use crate::guard::truncate_utf8;
 use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::{AcceptanceAttempt, TaskStatus};
+use crate::task_bus::{AcceptanceAttempt, TaskStatus, TaskTemplate};
 
 use super::review::CrossReviewSummary;
 use super::session::{TaskEnvelope, WebSessionMeta};
@@ -50,6 +50,8 @@ pub struct FullDelegateReport {
     pub risk_points: Vec<String>,
     pub questions: Vec<String>,
     pub blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_output: bool,
     pub web_reply_excerpt: Option<String>,
     pub action_required: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +88,8 @@ pub struct DelegateReport {
     pub risk_points: Vec<String>,
     pub questions: Vec<String>,
     pub blockers: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_reply_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,7 @@ pub(super) struct ReportContext<'a> {
     pub(super) report_path_override: Option<&'a Path>,
 }
 
+#[derive(Default)]
 pub(super) struct ReportAssemblyInput {
     pub(super) summary: String,
     pub(super) changed_files: Vec<String>,
@@ -116,6 +121,11 @@ pub(super) struct ReportAssemblyInput {
     pub(super) web_reply_excerpt: Option<String>,
     pub(super) action_required: Option<String>,
     pub(super) allow_compact_excerpt: bool,
+}
+
+pub(super) struct ReportPersistence {
+    pub(super) report: DelegateReport,
+    pub(super) saved_to_requested_path: bool,
 }
 
 pub(super) fn build_final_report(
@@ -153,9 +163,14 @@ pub(super) fn build_final_report(
             allow_compact_excerpt: raw_summary_empty,
         },
     )
+    .report
 }
 
-pub(super) fn build_human_report(ctx: &ReportContext<'_>, reason: &str) -> DelegateReport {
+pub(super) fn build_human_report(
+    ctx: &ReportContext<'_>,
+    reason: &str,
+    reply: String,
+) -> DelegateReport {
     let git_stat = ctx
         .workspace_root
         .map(compute_git_diff_stat)
@@ -165,25 +180,31 @@ pub(super) fn build_human_report(ctx: &ReportContext<'_>, reason: &str) -> Deleg
         TaskStatus::NeedsHuman,
         ReportAssemblyInput {
             summary: reason.to_owned(),
-            changed_files: Vec::new(),
-            verification: None,
             git_stat,
-            risk_points: Vec::new(),
-            questions: Vec::new(),
             blockers: vec![reason.to_owned()],
-            web_reply_excerpt: None,
+            web_reply_excerpt: Some(reply),
             action_required: Some(reason.to_owned()),
-            allow_compact_excerpt: false,
+            ..Default::default()
         },
     )
+    .report
 }
+
+pub(super) fn has_partial_output(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::NeedsHuman | TaskStatus::TimedOut | TaskStatus::CompletedUnreported
+    )
+}
+
 pub(super) fn assemble_and_persist_reports(
     ctx: &ReportContext<'_>,
     status: TaskStatus,
     input: ReportAssemblyInput,
-) -> DelegateReport {
+) -> ReportPersistence {
     let exit_code = exit_code_for_status(status);
     let exit_reason = exit_reason_for_code(exit_code).to_owned();
+    let partial_output = has_partial_output(status);
     let duration_ms = ctx.started.elapsed().as_millis() as u64;
     let mcp_tool_calls = ctx
         .envelope
@@ -199,10 +220,10 @@ pub(super) fn assemble_and_persist_reports(
         .map(|e| e.task.acceptance_history.clone())
         .unwrap_or_default();
     let acceptance_passed = if status == TaskStatus::CompletedUnreported
-        && ctx
-            .envelope
-            .is_some_and(|e| !e.task.acceptance_commands.is_empty())
-    {
+        && ctx.envelope.is_some_and(|e| {
+            !e.task.acceptance_commands.is_empty()
+                && !e.task.template.is_some_and(TaskTemplate::is_read_only)
+        }) {
         Some(false)
     } else {
         ctx.envelope
@@ -235,21 +256,24 @@ pub(super) fn assemble_and_persist_reports(
         risk_points: input.risk_points.clone(),
         questions: input.questions.clone(),
         blockers: input.blockers.clone(),
+        partial_output,
         web_reply_excerpt: input.web_reply_excerpt.clone(),
         action_required: input.action_required.clone(),
         review: None,
     };
-    let report_path = write_full_report(
+    let saved_to_requested_path = persist_with_recovery(
         &mut full_report,
         ctx.workspace_root,
         ctx.report_path_override,
     );
 
-    let compact_excerpt = if input.allow_compact_excerpt
+    let compact_excerpt = if (input.allow_compact_excerpt
         && matches!(
             status,
             TaskStatus::CompletedUnreported | TaskStatus::NeedsInput | TaskStatus::NeedsHuman
-        ) {
+        ))
+        || (partial_output && full_report.report_path.is_none())
+    {
         input
             .web_reply_excerpt
             .as_deref()
@@ -264,7 +288,7 @@ pub(super) fn assemble_and_persist_reports(
         Vec::new()
     };
 
-    DelegateReport {
+    let report = DelegateReport {
         task_id: ctx.task_id.to_owned(),
         status,
         exit_code,
@@ -275,7 +299,7 @@ pub(super) fn assemble_and_persist_reports(
         ui_mode: ctx.web_meta.ui_mode.clone(),
         web_model: ctx.web_meta.web_model.clone(),
         requested_models: compact_requested_models,
-        report_path,
+        report_path: full_report.report_path,
         acceptance_passed,
         acceptance_attempts,
         acceptance_summary,
@@ -284,37 +308,36 @@ pub(super) fn assemble_and_persist_reports(
         git_diff_stat: input.git_stat,
         risk_points: input.risk_points,
         questions: input.questions,
-        blockers: input.blockers,
+        blockers: full_report.blockers,
+        partial_output,
         web_reply_excerpt: compact_excerpt,
         action_required: input.action_required,
         review: None,
+    };
+    ReportPersistence {
+        report,
+        saved_to_requested_path,
     }
 }
 
-pub(super) fn update_persisted_full_report(
-    workspace_root: Option<&Path>,
-    report_path_override: Option<&Path>,
-    compact: &DelegateReport,
-) {
-    let raw_target = match report_path_override {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
-        None => workspace_root
-            .unwrap_or(Path::new("."))
-            .join(".mcp-trash")
-            .join("reports")
-            .join(format!("{}.json", compact.task_id)),
-    };
-    let Ok(bytes) = fs::read(&raw_target) else {
+pub(super) fn update_persisted_full_report(compact: &mut DelegateReport) {
+    let Some(path) = compact.report_path.as_deref().map(Path::new) else {
         return;
     };
-    let Ok(mut full) = serde_json::from_slice::<FullDelegateReport>(&bytes) else {
-        return;
+    let update = || {
+        let bytes = fs::read(path)?;
+        let mut full: FullDelegateReport = serde_json::from_slice(&bytes)?;
+        full.exit_code = compact.exit_code;
+        full.exit_reason = compact.exit_reason.clone();
+        full.action_required = compact.action_required.clone();
+        full.review = compact.review.clone();
+        write_full_report(&mut full, path)
     };
-    full.exit_code = compact.exit_code;
-    full.exit_reason = compact.exit_reason.clone();
-    full.review = compact.review.clone();
-    let _ = write_full_report(&mut full, workspace_root, report_path_override);
+    if let Err(err) = update() {
+        let blocker = format!("Could not update report at {}: {err}", path.display());
+        eprintln!("gemlatch delegate: {blocker}");
+        compact.blockers.insert(0, blocker);
+    }
 }
 
 fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
@@ -337,43 +360,82 @@ fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
         .collect()
 }
 
-fn write_full_report(
+fn default_report_path(workspace_root: &Path, task_id: &str) -> PathBuf {
+    workspace_root
+        .join(".mcp-trash")
+        .join("reports")
+        .join(format!("{task_id}.json"))
+}
+
+fn persist_with_recovery(
     report: &mut FullDelegateReport,
     workspace_root: Option<&Path>,
     override_path: Option<&Path>,
-) -> Option<String> {
-    let raw_target = match override_path {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
-        None => workspace_root
-            .unwrap_or(Path::new("."))
-            .join(".mcp-trash")
-            .join("reports")
-            .join(format!("{}.json", report.task_id)),
+) -> bool {
+    let root = workspace_root.unwrap_or(Path::new("."));
+    let default = default_report_path(root, &report.task_id);
+    let requested = override_path.map_or_else(|| default.clone(), |path| root.join(path));
+    let err = match write_full_report(report, &requested) {
+        Ok(()) => return true,
+        Err(err) => err,
     };
-    let parent = raw_target.parent()?;
-    if fs::create_dir_all(parent).is_err() {
-        return None;
+    let blocker = format!("Could not save report to {}: {err}", requested.display());
+    eprintln!("gemlatch delegate: {blocker}");
+    report.blockers.insert(0, blocker);
+    if !report.partial_output {
+        return false;
     }
-    let abs_target = fs::canonicalize(parent)
-        .ok()
-        .and_then(|p| raw_target.file_name().map(|name| p.join(name)))
-        .unwrap_or_else(|| raw_target.clone());
-    let display_path = strip_verbatim_prefix(&abs_target).display().to_string();
-    report.report_path = Some(display_path.clone());
-    let Ok(bytes) = serde_json::to_vec_pretty(report) else {
-        return None;
+    if requested != default {
+        match write_full_report(report, &default) {
+            Ok(()) => return false,
+            Err(err) => report.blockers.push(format!(
+                "Could not save recovery report to {}: {err}",
+                default.display()
+            )),
+        }
+    }
+
+    let mut recover_in_temp = || {
+        let dir = tempfile::Builder::new()
+            .prefix("gemlatch-recovery-")
+            .tempdir()?;
+        write_full_report(report, &dir.path().join("report.json"))?;
+        let _ = dir.keep();
+        Ok::<(), io::Error>(())
     };
-    let Ok(mut temp) = NamedTempFile::new_in(parent) else {
-        return None;
+    if let Err(err) = recover_in_temp() {
+        let blocker = format!("Could not save a temporary recovery report: {err}");
+        eprintln!("gemlatch delegate: {blocker}");
+        report.blockers.push(blocker);
+    }
+    false
+}
+
+fn write_full_report(report: &mut FullDelegateReport, target: &Path) -> io::Result<()> {
+    report.report_path = None;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = target.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "report path has no filename")
+    })?;
+    fs::create_dir_all(parent)?;
+    let abs_target = fs::canonicalize(parent)?.join(name);
+    report.report_path = Some(strip_verbatim_prefix(&abs_target).display().to_string());
+    let save = || {
+        let bytes = serde_json::to_vec_pretty(&report)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&abs_target).map_err(|error| error.error)?;
+        Ok(())
     };
-    if temp.write_all(&bytes).is_err() || temp.as_file().sync_all().is_err() {
-        return None;
+    let result = save();
+    if result.is_err() {
+        report.report_path = None;
     }
-    if temp.persist(&abs_target).is_err() {
-        return None;
-    }
-    Some(display_path)
+    result
 }
 pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> String {
     if let Ok(pretty) = serde_json::to_string_pretty(report)
@@ -501,6 +563,17 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
                 }
             }
             out.push_str(&format!("\n### Summary\n{}\n", report.summary));
+            if !report.blockers.is_empty() {
+                out.push_str("\n### Blockers\n");
+                for blocker in &report.blockers {
+                    out.push_str(&format!("- {blocker}\n"));
+                }
+            }
+            if report.report_path.is_none()
+                && let Some(reply) = &report.web_reply_excerpt
+            {
+                out.push_str(&format!("\n### Reply Excerpt\n{reply}\n"));
+            }
             if !report.risk_points.is_empty() {
                 out.push_str("\n### Risk Points\n");
                 for r in &report.risk_points {

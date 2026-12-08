@@ -41,7 +41,7 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 #[cfg(not(windows))]
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished.";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -148,7 +148,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
             let report_tool = Tool::new(
                 "report_task_done",
-                "Report completion, failure, or clarifying questions for a delegated task so the local delegate CLI wakes immediately.",
+                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
                 report_schema.as_object().expect("argument schema is an object").clone(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));

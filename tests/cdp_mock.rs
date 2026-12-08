@@ -1,3 +1,5 @@
+use std::io;
+use std::process::Command;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -106,4 +108,23 @@ fn loopback_guards_reject_remote_hosts() {
     assert!(validate_loopback_ws("ws://127.0.0.1:9222@evil.com/devtools/page/1").is_err());
     assert!(validate_loopback_ws("ws://127.0.0.1@evil.com/devtools/page/1").is_err());
     assert!(validate_loopback_ws("ws://user:pass@127.0.0.1:9222/devtools/page/1").is_err());
+}
+
+#[test]
+fn javascript_probe_recognizes_real_card_labels_and_hashes_the_reply() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/gemini_probe_fixtures.js"
+    );
+    match Command::new("node").arg(script).output() {
+        Ok(output) => assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("Node.js unavailable. Run the JavaScript probe fixture separately.");
+        }
+        Err(err) => panic!("could not launch the JavaScript fixture: {err}"),
+    }
 }

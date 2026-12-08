@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 use crate::local_http::{LocalHttpError, get_json, put_json};
 
@@ -29,6 +30,18 @@ pub enum CdpError {
     Protocol(String),
     #[error("CDP JS exception: {0}")]
     JsException(String),
+}
+
+impl CdpError {
+    pub(crate) fn is_connection_fault(&self) -> bool {
+        matches!(self, Self::Closed | Self::Ws(_) | Self::Timeout { .. })
+            || matches!(
+                self,
+                Self::Protocol(detail)
+                    if detail.contains("Cannot find default execution context")
+                        || detail.contains("Execution context was destroyed")
+            )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,10 +95,25 @@ pub fn validate_loopback_ws(ws_url: &str) -> Result<(), CdpError> {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
 
+struct PendingRequest<'a> {
+    id: u64,
+    pending: &'a PendingMap,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 pub struct CdpClient {
+    ws_url: String,
     next_id: AtomicU64,
     tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
+    closed: CancellationToken,
     _reader: tokio::task::JoinHandle<()>,
     _writer: tokio::task::JoinHandle<()>,
 }
@@ -104,58 +132,89 @@ impl CdpClient {
         let (mut ws_sink, mut ws_source) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let closed = CancellationToken::new();
 
         let writer_pending = pending.clone();
+        let writer_closed = closed.clone();
         let writer = tokio::spawn(async move {
-            while let Some(text) = rx.recv().await {
-                if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                    fail_all_pending(&writer_pending);
-                    break;
+            let write_requests = async {
+                while let Some(text) = rx.recv().await {
+                    if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = writer_closed.cancelled() => {}
+                _ = write_requests => {}
             }
+            writer_closed.cancel();
+            fail_all_pending(&writer_pending);
         });
 
         let reader_pending = pending.clone();
+        let reader_closed = closed.clone();
         let reader = tokio::spawn(async move {
-            while let Some(item) = ws_source.next().await {
-                let Ok(msg) = item else {
-                    break;
-                };
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
-                    Message::Close(_) => break,
-                    _ => continue,
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                // Ignore unsolicited CDP events (no numeric "id").
-                let Some(id) = val.get("id").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let waiter = reader_pending
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&id));
-                if let Some(waiter) = waiter {
-                    if let Some(err) = val.get("error") {
-                        let _ = waiter.send(Err(CdpError::Protocol(err.to_string())));
-                    } else {
-                        let result = val.get("result").cloned().unwrap_or(Value::Null);
-                        let _ = waiter.send(Ok(result));
+            let read_responses = async {
+                while let Some(item) = ws_source.next().await {
+                    let Ok(msg) = item else {
+                        break;
+                    };
+                    let text = match msg {
+                        Message::Text(t) => t.to_string(),
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    // Ignore unsolicited CDP events (no numeric "id").
+                    let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let waiter = reader_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(&id));
+                    if let Some(waiter) = waiter {
+                        if let Some(err) = val.get("error") {
+                            let _ = waiter.send(Err(CdpError::Protocol(err.to_string())));
+                        } else {
+                            let result = val.get("result").cloned().unwrap_or(Value::Null);
+                            let _ = waiter.send(Ok(result));
+                        }
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = reader_closed.cancelled() => {}
+                _ = read_responses => {}
             }
+            reader_closed.cancel();
             fail_all_pending(&reader_pending);
         });
 
         Ok(Self {
+            ws_url: ws_url.to_owned(),
             next_id: AtomicU64::new(1),
             tx,
             pending,
+            closed,
             _reader: reader,
             _writer: writer,
         })
+    }
+
+    pub(crate) async fn reconnect_for_observation(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
+        // Reuse the original page endpoint. Pending calls and queued frames belong
+        // to the old connection and never transfer to the replacement.
+        *self = Box::pin(Self::connect(&self.ws_url, timeout)).await?;
+        Ok(())
     }
 
     pub async fn call(
@@ -168,27 +227,26 @@ impl CdpClient {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().map_err(|_| CdpError::Closed)?;
+            if self.closed.is_cancelled() {
+                return Err(CdpError::Closed);
+            }
             map.insert(id, resp_tx);
         }
+        let _request = PendingRequest {
+            id,
+            pending: &self.pending,
+        };
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         if self.tx.send(payload).is_err() {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&id);
-            }
             return Err(CdpError::Closed);
         }
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
-            Err(_) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
-                }
-                Err(CdpError::Timeout {
-                    method: method.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
-                })
-            }
+            Err(_) => Err(CdpError::Timeout {
+                method: method.to_owned(),
+                timeout_ms: timeout.as_millis() as u64,
+            }),
         }
     }
 
@@ -332,6 +390,7 @@ impl CdpClient {
 
 impl Drop for CdpClient {
     fn drop(&mut self) {
+        self.closed.cancel();
         self._reader.abort();
         self._writer.abort();
     }

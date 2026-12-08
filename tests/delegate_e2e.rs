@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,12 +125,95 @@ enum MockMode {
     RedirectToSpecificChat,
     CrossReviewApprove,
     CrossReviewBlocker,
+    CrossReviewApprovalCard,
     WrongModeChatNeon,
     DoctorLanguage(&'static str),
     LoginRedirect,
     ApprovalCard,
     TimeoutGenerating,
+    LostSendConfirmation,
     FallbackReply(String),
+    NonceReply {
+        case: NonceCase,
+        report_path: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum NonceCase {
+    Valid,
+    ValidAfterRetry,
+    InvalidAfterRetry,
+    CheckpointBlocked,
+}
+
+const APPROVAL_PARTIAL: &str = "Partial reply before confirmation.\nSecond line with details.\n";
+const TIMEOUT_PARTIAL: &str = "Partial reply while Stop is visible.\n";
+const FIRST_UNWRAPPED_REPLY: &str = "  Found the entry point at src/lib.rs:12.\n";
+const SECOND_UNWRAPPED_REPLY: &str = "  Still missing the closing delimiter.\n";
+const WRAPPED_RESULT: &str = "Entry point `src/lib.rs:12`\n- Follow the call chain.";
+
+async fn respond_to_task(
+    gw_port: u16,
+    key: &str,
+    task_id: &str,
+    mode: MockMode,
+    nonce_replies: &Mutex<Option<[String; 2]>>,
+) {
+    let claim_body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "get_pending_task", "arguments": { "task_id": task_id } }
+    })
+    .to_string();
+    let claim_resp = mcp_post_resp(gw_port, key, &claim_body).await;
+    let (_, body) = claim_resp.split_once("\r\n\r\n").unwrap();
+    let rpc_text = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(body);
+    let rpc: Value = serde_json::from_str(rpc_text).unwrap();
+    let claimed: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    if let Some(nonce) = claimed["nonce"].as_str() {
+        let wrap = |result: &str| {
+            format!("<<<GL_RESULT_{nonce}>>>\n{result}\n<<<END_GL_RESULT_{nonce}>>>")
+        };
+        let replies = match mode {
+            MockMode::CrossReviewApprove => [wrap("Looks clean.\nVERDICT: APPROVE"), String::new()],
+            MockMode::CrossReviewBlocker => [
+                wrap("[BLOCKER] Unhandled edge case in src/lib.rs\nVERDICT: CHANGES_REQUESTED"),
+                String::new(),
+            ],
+            MockMode::CrossReviewApprovalCard => [APPROVAL_PARTIAL.into(), String::new()],
+            MockMode::NonceReply { case, .. } => match case {
+                NonceCase::Valid => [wrap(WRAPPED_RESULT), String::new()],
+                NonceCase::ValidAfterRetry => [FIRST_UNWRAPPED_REPLY.into(), wrap(WRAPPED_RESULT)],
+                NonceCase::InvalidAfterRetry => [
+                    FIRST_UNWRAPPED_REPLY.into(),
+                    format!("<<<GL_RESULT_{nonce}>>>\n{SECOND_UNWRAPPED_REPLY}"),
+                ],
+                NonceCase::CheckpointBlocked => [FIRST_UNWRAPPED_REPLY.into(), String::new()],
+            },
+            _ => unreachable!("a read-only test must configure a nonce reply"),
+        };
+        *nonce_replies.lock().unwrap() = Some(replies);
+        return;
+    }
+    let done_body = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": task_id,
+                "status": "completed",
+                "summary": "Mock Gemini completed the task.",
+                "changed_files": ["src/lib.rs"],
+                "verification": "cargo check ok"
+            }
+        }
+    })
+    .to_string();
+    mcp_post(gw_port, key, &done_body).await;
 }
 
 async fn spawn_mock_chrome(
@@ -190,7 +274,7 @@ async fn spawn_mock_chrome(
             };
             let recorded = recorded.clone();
             let last_task_id = last_task_id.clone();
-            let prompt_sent = Arc::new(Mutex::new(false));
+            let nonce_replies = Arc::new(Mutex::new(None));
             let ws_id = {
                 let mut guard = ws_counter.lock().unwrap();
                 *guard += 1;
@@ -203,21 +287,44 @@ async fn spawn_mock_chrome(
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
+                let mut prompt_sent = false;
+                let mut follow_up_sent = false;
+                let mut send_clicked = false;
+                let mut post_send_probes = 0;
+                let mut approval_detected = false;
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else { continue };
                     let req: Value = serde_json::from_str(&text).unwrap();
                     let id = req["id"].as_u64().unwrap();
                     let method = req["method"].as_str().unwrap_or("");
                     let result = match method {
+                        "Input.dispatchKeyEvent" | "Input.dispatchMouseEvent" => {
+                            assert!(!approval_detected, "browser input after approval detection");
+                            json!({})
+                        }
                         "Input.insertText" => {
+                            assert!(!approval_detected, "prompt inserted under an approval card");
                             let s = req["params"]["text"].as_str().unwrap_or("").to_owned();
                             recorded.lock().unwrap().push(s.clone());
-                            if let Some(pos) = s.find("task_id=\"") {
-                                *prompt_sent.lock().unwrap() = true;
-                                let rest = &s[pos + 9..];
-                                if let Some(end) = rest.find('"') {
-                                    *last_task_id.lock().unwrap() = Some(rest[..end].to_owned());
+                            if s.starts_with("Please resend the same result") {
+                                assert!(!follow_up_sent, "more than one nonce follow-up");
+                                if let MockMode::NonceReply { report_path, .. } = &mode {
+                                    let checkpoint: Value =
+                                        serde_json::from_slice(&fs::read(report_path).unwrap())
+                                            .unwrap();
+                                    assert_eq!(checkpoint["partial_output"], true);
+                                    assert_eq!(
+                                        checkpoint["web_reply_excerpt"],
+                                        FIRST_UNWRAPPED_REPLY
+                                    );
                                 }
+                                follow_up_sent = true;
+                            }
+                            if let Some((_, rest)) = s.split_once("task_id=\"")
+                                && let Some((tid, _)) = rest.split_once('"')
+                            {
+                                prompt_sent = true;
+                                *last_task_id.lock().unwrap() = Some(tid.to_owned());
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
@@ -226,107 +333,85 @@ async fn spawn_mock_chrome(
                                         | MockMode::RedirectToSpecificChat
                                         | MockMode::CrossReviewApprove
                                         | MockMode::CrossReviewBlocker
+                                        | MockMode::CrossReviewApprovalCard
+                                        | MockMode::ApprovalCard
+                                        | MockMode::NonceReply { .. }
                                 ) {
-                                    let rest = &s[pos + 9..];
-                                    if let Some(end) = rest.find('"') {
-                                        let tid = rest[..end].to_owned();
-                                        let key = gw_key.clone();
-                                        let mode_clone = mode.clone();
-                                        tokio::spawn(async move {
-                                            tokio::time::sleep(Duration::from_millis(80)).await;
-                                            let claim_body = json!({
-                                                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                                "params": { "name": "get_pending_task", "arguments": { "task_id": tid } }
-                                            }).to_string();
-                                            let claim_resp =
-                                                mcp_post_resp(gw_port, &key, &claim_body).await;
-                                            let is_review = claim_resp
-                                                .contains("TEMPLATE [review]")
-                                                || claim_resp.contains("\"template\":\"review\"");
-                                            tokio::time::sleep(Duration::from_millis(50)).await;
-                                            let (summary, changed) = if is_review {
-                                                match mode_clone {
-                                                    MockMode::CrossReviewBlocker => (
-                                                        "[BLOCKER] Unhandled edge case in src/lib.rs\nVERDICT: CHANGES_REQUESTED".to_owned(),
-                                                        vec![],
-                                                    ),
-                                                    _ => (
-                                                        "Looks clean.\nVERDICT: APPROVE".to_owned(),
-                                                        vec![],
-                                                    ),
-                                                }
-                                            } else if matches!(
-                                                mode_clone,
-                                                MockMode::CrossReviewApprove
-                                                    | MockMode::CrossReviewBlocker
-                                            ) {
-                                                (
-                                                    "Mock Gemini completed primary task."
-                                                        .to_owned(),
-                                                    vec!["src/lib.rs".to_owned()],
-                                                )
-                                            } else {
-                                                (
-                                                    "Mock Gemini completed the task.".to_owned(),
-                                                    vec!["src/lib.rs".to_owned()],
-                                                )
-                                            };
-                                            let done_body = json!({
-                                                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                                "params": {
-                                                    "name": "report_task_done",
-                                                    "arguments": {
-                                                        "task_id": tid,
-                                                        "status": "completed",
-                                                        "summary": summary,
-                                                        "changed_files": changed,
-                                                        "verification": "cargo check ok"
-                                                    }
-                                                }
-                                            })
-                                            .to_string();
-                                            mcp_post(gw_port, &key, &done_body).await;
-                                        });
-                                    }
+                                    let tid = tid.to_owned();
+                                    let key = gw_key.clone();
+                                    let mode = mode.clone();
+                                    let nonce_replies = nonce_replies.clone();
+                                    tokio::spawn(async move {
+                                        respond_to_task(gw_port, &key, &tid, mode, &nonce_replies)
+                                            .await;
+                                    });
                                 }
                             }
                             json!({})
                         }
                         "Runtime.evaluate" => {
                             let expr = req["params"]["expression"].as_str().unwrap_or("");
-                            let sent = *prompt_sent.lock().unwrap();
+                            assert!(
+                                !approval_detected || !expr.contains(".click()"),
+                                "page clicks after approval detection"
+                            );
+                            if expr.contains("btn.click()") {
+                                send_clicked = true;
+                                if matches!(mode, MockMode::LostSendConfirmation) {
+                                    recorded.lock().unwrap().push("mock send click".into());
+                                }
+                            }
+                            if expr.contains("loginRedirect") && send_clicked {
+                                post_send_probes += 1;
+                                if matches!(mode, MockMode::LostSendConfirmation)
+                                    && post_send_probes == 1
+                                {
+                                    // Keep the connection usable but drop this observation reply.
+                                    continue;
+                                }
+                                if matches!(mode, MockMode::ApprovalCard)
+                                    && post_send_probes > 1
+                                    && !approval_detected
+                                {
+                                    let health: Value =
+                                        get_json(gw_port, "/health", Duration::from_secs(2))
+                                            .await
+                                            .unwrap();
+                                    approval_detected =
+                                        health["in_flight_calls"].as_u64().unwrap() > 0;
+                                }
+                                if matches!(mode, MockMode::CrossReviewApprovalCard)
+                                    && ws_id > 1
+                                    && post_send_probes > 1
+                                {
+                                    approval_detected = true;
+                                }
+                            }
+                            let reply =
+                                match &mode {
+                                    MockMode::ApprovalCard if approval_detected => {
+                                        Some(APPROVAL_PARTIAL.to_owned())
+                                    }
+                                    MockMode::TimeoutGenerating if prompt_sent => {
+                                        Some(TIMEOUT_PARTIAL.to_owned())
+                                    }
+                                    MockMode::FallbackReply(r) if prompt_sent => {
+                                        let tid = last_task_id.lock().unwrap();
+                                        Some(r.replace(
+                                            "{{TASK_ID}}",
+                                            tid.as_deref().unwrap_or_default(),
+                                        ))
+                                    }
+                                    _ => nonce_replies.lock().unwrap().as_ref().map(|replies| {
+                                        replies[usize::from(follow_up_sent)].clone()
+                                    }),
+                                };
                             let val = if expr.contains("loginRedirect") {
-                                let (login_redirect, approval, generating, reply_count, reply_len) =
-                                    match &mode {
-                                        MockMode::LoginRedirect => (true, false, false, 0, 0),
-                                        MockMode::ApprovalCard => (false, sent, false, 0, 0),
-                                        MockMode::TimeoutGenerating => (false, false, sent, 0, 0),
-                                        MockMode::FallbackReply(r) => {
-                                            let tid = last_task_id
-                                                .lock()
-                                                .unwrap()
-                                                .clone()
-                                                .unwrap_or_default();
-                                            let rendered = r.replace("{{TASK_ID}}", &tid);
-                                            (
-                                                false,
-                                                false,
-                                                false,
-                                                if sent { 1 } else { 0 },
-                                                if sent { rendered.len() } else { 0 },
-                                            )
-                                        }
-                                        MockMode::NormalMcp
-                                        | MockMode::NormalTaskHydrogen
-                                        | MockMode::FallbackModelPro
-                                        | MockMode::RedirectToSpecificChat
-                                        | MockMode::CrossReviewApprove
-                                        | MockMode::CrossReviewBlocker
-                                        | MockMode::DoctorLanguage(_)
-                                        | MockMode::WrongModeChatNeon => {
-                                            (false, false, false, 0, 0)
-                                        }
-                                    };
+                                let login_redirect = matches!(mode, MockMode::LoginRedirect);
+                                let reply_count = reply
+                                    .as_ref()
+                                    .map_or(0, |_| 1 + usize::from(follow_up_sent));
+                                let reply_text = reply.as_deref().unwrap_or_default();
                                 let (ui_mode, web_model) = match &mode {
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
@@ -345,14 +430,16 @@ async fn spawn_mock_chrome(
                                 let page_url = if login_redirect {
                                     "https://accounts.google.com/ServiceLogin"
                                 } else if matches!(mode, MockMode::RedirectToSpecificChat) {
-                                    if sent {
+                                    if prompt_sent {
                                         "https://gemini.google.com/app/9f3eb000901ad530"
                                     } else {
                                         "https://gemini.google.com/app"
                                     }
                                 } else if matches!(
                                     mode,
-                                    MockMode::CrossReviewApprove | MockMode::CrossReviewBlocker
+                                    MockMode::CrossReviewApprove
+                                        | MockMode::CrossReviewBlocker
+                                        | MockMode::CrossReviewApprovalCard
                                 ) {
                                     if ws_id > 1 {
                                         "https://gemini.google.com/app/review_session_999"
@@ -370,17 +457,20 @@ async fn spawn_mock_chrome(
                                     "captcha_or_rate_limit": false,
                                     "input_ready": !login_redirect,
                                     "send_enabled": true,
-                                    "generating": generating,
-                                    "approval_card_visible": approval,
+                                    "generating": prompt_sent && matches!(mode, MockMode::TimeoutGenerating),
+                                    "approval_card_visible": approval_detected,
                                     "reply_count": reply_count,
-                                    "last_reply_len": reply_len,
-                                    "last_reply_preview": "",
+                                    "last_reply_len": reply_text.trim().len(),
+                                    "last_reply_preview": reply_text.trim(),
                                     "ui_mode": ui_mode,
                                     "web_model": web_model
                                 });
                                 if let MockMode::DoctorLanguage(lang) = &mode {
                                     assert!(expr.contains("document.documentElement.lang"));
                                     probe["page_lang"] = json!(lang);
+                                }
+                                if expr.contains("last_reply: lastText") {
+                                    probe["last_reply"] = json!(reply_text);
                                 }
                                 probe
                             } else if expr.contains("const out = [];")
@@ -403,17 +493,11 @@ async fn spawn_mock_chrome(
                             } else if expr.contains("assistant_message")
                                 || expr.contains("model-response")
                             {
-                                match &mode {
-                                    MockMode::FallbackReply(r) => {
-                                        let tid = last_task_id
-                                            .lock()
-                                            .unwrap()
-                                            .clone()
-                                            .unwrap_or_default();
-                                        json!(r.replace("{{TASK_ID}}", &tid))
-                                    }
-                                    _ => json!(""),
-                                }
+                                json!(reply.unwrap_or_default())
+                            } else if matches!(mode, MockMode::LostSendConfirmation)
+                                && expr.contains(".trim().length === 0")
+                            {
+                                json!(false)
                             } else {
                                 json!(true)
                             };
@@ -440,6 +524,25 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
     })
     .await
     .unwrap()
+}
+
+fn read_full_report(report: &Value) -> Value {
+    let path = report["report_path"].as_str().expect("full report path");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn assert_recovered_report(report: &Value, requested: &std::path::Path, contents: &str) -> Value {
+    let full = read_full_report(report);
+    let path = std::path::Path::new(report["report_path"].as_str().unwrap());
+    assert_ne!(path, requested);
+    assert_eq!(full["report_path"], report["report_path"]);
+    assert_eq!(full["partial_output"], true);
+    assert_eq!(full["web_reply_excerpt"], contents);
+    assert_eq!(full["blockers"], report["blockers"]);
+    let blocker = report["blockers"][0].as_str().unwrap();
+    assert!(blocker.contains("Could not save report"), "{blocker}");
+    assert!(blocker.contains(requested.to_str().unwrap()), "{blocker}");
+    full
 }
 
 #[tokio::test]
@@ -601,8 +704,17 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
         "login redirect must finalize task"
     );
 
-    // 2. Approval card with --approval-timeout-sec 0 -> exit 4, no ghost task
+    let blocked_parent = gw._dir.path().join("blocked-report-parent");
+    fs::write(&blocked_parent, "not a directory").unwrap();
+    let report_path = blocked_parent.join("report.json");
+
+    // 2. Approval card during an MCP acceptance call ignores the approval timeout.
     let (cdp_port2, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::ApprovalCard).await;
+    let long_acceptance = if cfg!(windows) {
+        "Start-Sleep -Seconds 15"
+    } else {
+        "sleep 15"
+    };
     let out2 = run_cli(vec![
         "delegate".into(),
         "--prompt".into(),
@@ -611,23 +723,50 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
         gw.port.to_string(),
         "--cdp-port".into(),
         cdp_port2.to_string(),
+        "--acceptance".into(),
+        long_acceptance.into(),
         "--approval-timeout-sec".into(),
-        "0".into(),
+        "120".into(),
+        "--report-path".into(),
+        report_path.display().to_string(),
         "--format".into(),
         "json".into(),
         "--timeout-sec".into(),
         "15".into(),
     ])
     .await;
-    assert_eq!(out2.status.code(), Some(4));
+    assert_eq!(
+        out2.status.code(),
+        Some(4),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
     let stderr = String::from_utf8_lossy(&out2.stderr);
     let notice = "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny.";
     assert_eq!(stderr.lines().filter(|line| *line == notice).count(), 1);
     let report: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(report["exit_code"], 4);
+    assert_eq!(report["status"], "needs_human");
+    assert_recovered_report(&report, &report_path, APPROVAL_PARTIAL);
+    let task_id = report["task_id"].as_str().unwrap();
+    let snapshot: Value = get_json(
+        gw.port,
+        &format!("/local/tasks/{task_id}"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot["task"]["status"], "needs_human");
+    assert!(
+        snapshot["mcp_heartbeat"]["in_flight_calls"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(
         gw.active_task_id().await.is_none(),
-        "approval timeout must finalize task"
+        "approval card must finalize task"
     );
 
     // 3. Timeout (--timeout-sec 5) -> exit 5, no ghost task
@@ -641,15 +780,57 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
         gw.port.to_string(),
         "--cdp-port".into(),
         cdp_port3.to_string(),
+        "--report-path".into(),
+        report_path.display().to_string(),
         "--timeout-sec".into(),
         "5".into(),
     ])
     .await;
     assert_eq!(out3.status.code(), Some(5));
+    let report: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_recovered_report(&report, &report_path, TIMEOUT_PARTIAL);
     assert!(
         gw.active_task_id().await.is_none(),
         "timeout must finalize task"
     );
+}
+
+#[tokio::test]
+async fn delegate_stops_after_losing_initial_send_confirmation() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (cdp_port, requests) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::LostSendConfirmation).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Deliver this once".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--timeout-sec".into(),
+        "6".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["reason"], "cdp_unavailable");
+    assert!(
+        result["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Runtime.evaluate")
+    );
+    assert!(gw.active_task_id().await.is_none());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].contains("get_pending_task"));
+    assert_eq!(requests[1], "mock send click");
 }
 
 #[tokio::test]
@@ -686,6 +867,12 @@ async fn watchdog_fallback_sentinel_and_needs_input_finalize_cleanly() {
     let report_default: Value = serde_json::from_slice(&out_default.stdout).unwrap();
     assert_eq!(report_default["status"], "completed_unreported");
     assert_ne!(report_default["summary"], "Forged via sentinel");
+    let full = read_full_report(&report_default);
+    assert_eq!(full["partial_output"], true);
+    assert_eq!(
+        full["web_reply_excerpt"],
+        forged_sentinel.replace("{{TASK_ID}}", report_default["task_id"].as_str().unwrap())
+    );
     assert!(gw.active_task_id().await.is_none());
 
     // 2a. --allow-text-sentinel ON, mismatched/missing task_id -> CompletedUnreported (exit 7)
@@ -835,6 +1022,170 @@ async fn watchdog_fallback_sentinel_and_needs_input_finalize_cleanly() {
     );
 }
 
+async fn verify_nonce_case(template: &str, case: NonceCase) {
+    let gw = GatewayGuard::spawn(true).await;
+    let report_path = gw._dir.path().join("custom/nonce-report.json");
+    let checkpoint_blocked = matches!(case, NonceCase::CheckpointBlocked);
+    if checkpoint_blocked {
+        fs::write(report_path.parent().unwrap(), "not a directory").unwrap();
+    }
+    let (cdp_port, inserted) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::NonceReply {
+            case,
+            report_path: report_path.clone(),
+        },
+    )
+    .await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Find the project's entry point".into(),
+        "--template".into(),
+        template.into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--report-path".into(),
+        report_path.display().to_string(),
+        "--no-nudge".into(),
+        "--allow-text-sentinel".into(),
+        "--timeout-sec".into(),
+        "25".into(),
+    ])
+    .await;
+    let invalid = checkpoint_blocked || matches!(case, NonceCase::InvalidAfterRetry);
+    assert_eq!(
+        out.status.code(),
+        Some(if invalid { 7 } else { 0 }),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let full = if checkpoint_blocked {
+        assert_recovered_report(&report, &report_path, FIRST_UNWRAPPED_REPLY)
+    } else {
+        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap()
+    };
+    let task_id = report["task_id"].as_str().unwrap();
+    let snapshot: Value = get_json(
+        gw.port,
+        &format!("/local/tasks/{task_id}"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let nonce = snapshot["task"]["nonce"].as_str().unwrap();
+    assert_eq!(snapshot["mcp_heartbeat"]["total_calls_for_task"], 1);
+    assert_eq!(
+        snapshot["mcp_heartbeat"]["last_tool_name"],
+        "get_pending_task"
+    );
+    assert!(gw.active_task_id().await.is_none());
+    if checkpoint_blocked {
+        assert_eq!(snapshot["task"]["status"], "completed_unreported");
+        assert_eq!(snapshot["task"]["report"]["blockers"], full["blockers"]);
+    } else if invalid {
+        assert_eq!(snapshot["task"]["status"], "completed_unreported");
+        assert_eq!(full["partial_output"], true);
+        assert_eq!(
+            full["web_reply_excerpt"],
+            format!("<<<GL_RESULT_{nonce}>>>\n{SECOND_UNWRAPPED_REPLY}")
+        );
+        assert!(
+            full["risk_points"][0]
+                .as_str()
+                .unwrap()
+                .contains("after one follow-up")
+        );
+        assert_eq!(
+            snapshot["task"]["report"]["risk_points"],
+            full["risk_points"]
+        );
+    } else {
+        assert_eq!(snapshot["task"]["status"], "completed");
+        assert_eq!(snapshot["task"]["report"]["summary"], WRAPPED_RESULT);
+        assert_eq!(full["summary"], WRAPPED_RESULT);
+        assert!(full.get("partial_output").is_none());
+    }
+
+    let prompts = inserted.lock().unwrap();
+    assert!(!prompts[0].contains("report_task_done"), "{prompts:?}");
+    assert!(!prompts[0].contains("GEMLATCH_DONE"), "{prompts:?}");
+    if checkpoint_blocked || matches!(case, NonceCase::Valid) {
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+    } else {
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(
+            prompts[1],
+            format!(
+                "Please resend the same result wrapped with <<<GL_RESULT_{nonce}>>> and <<<END_GL_RESULT_{nonce}>>>."
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn recon_completes_from_the_nonce_delimited_response() {
+    verify_nonce_case("recon", NonceCase::Valid).await;
+}
+
+#[tokio::test]
+async fn review_recovers_a_nonce_delimited_response_after_one_follow_up() {
+    verify_nonce_case("review", NonceCase::ValidAfterRetry).await;
+}
+
+#[tokio::test]
+async fn recon_saves_partial_output_when_the_nonce_reply_still_lacks_closure() {
+    verify_nonce_case("recon", NonceCase::InvalidAfterRetry).await;
+}
+
+#[tokio::test]
+async fn recon_preserves_raw_reply_without_follow_up_when_checkpoint_is_blocked() {
+    verify_nonce_case("recon", NonceCase::CheckpointBlocked).await;
+}
+
+#[tokio::test]
+async fn cross_review_approval_exits_four_and_links_to_the_review_partial_report() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (cdp_port, _) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::CrossReviewApprovalCard).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Update the implementation".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--cross-review".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["exit_reason"], "needs_human");
+    assert_eq!(report["review"]["status"], "needs_human");
+    let primary = read_full_report(&report);
+    assert_eq!(primary["status"], "completed");
+    assert_eq!(primary["exit_code"], 4);
+    let path = report["review"]["review_report_path"].as_str().unwrap();
+    let review: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(review["status"], "needs_human");
+    assert_eq!(review["partial_output"], true);
+    assert_eq!(review["web_reply_excerpt"], APPROVAL_PARTIAL);
+    assert!(gw.active_task_id().await.is_none());
+}
+
 #[tokio::test]
 async fn task_subcommands_and_bounded_json_work() {
     let gw = GatewayGuard::spawn(true).await;
@@ -913,6 +1264,7 @@ async fn task_subcommands_and_bounded_json_work() {
         risk_points: vec!["R".repeat(500)],
         questions: vec![],
         blockers: vec![],
+        partial_output: false,
         web_reply_excerpt: Some("W".repeat(20_000)),
         action_required: None,
         review: None,

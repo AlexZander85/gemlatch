@@ -1,6 +1,7 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 mod batch;
 mod doctor;
+mod monitor;
 mod report;
 mod review;
 mod session;

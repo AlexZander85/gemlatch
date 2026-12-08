@@ -569,20 +569,52 @@ fn templates_inject_standardized_instructions_into_get_pending_task() {
                 .contains(expected_snippet),
             "{payload}"
         );
-        assert!(
-            payload["acceptance_gate_notice"]
-                .as_str()
-                .unwrap()
-                .contains("acceptance_commands"),
-            "{payload}"
-        );
-        assert!(
-            payload["protocol_reminder"]
-                .as_str()
-                .unwrap()
-                .contains(expected_snippet),
-            "{payload}"
-        );
+        let reminder = payload["protocol_reminder"].as_str().unwrap();
+        assert!(reminder.contains(expected_snippet), "{payload}");
+        if matches!(tpl, "recon" | "review") {
+            let nonce = payload["nonce"].as_str().unwrap();
+            assert_eq!(nonce.len(), 16);
+            for delimiter in [
+                format!("<<<GL_RESULT_{nonce}>>>"),
+                format!("<<<END_GL_RESULT_{nonce}>>>"),
+            ] {
+                assert!(reminder.contains(&delimiter), "{payload}");
+                assert!(
+                    payload["template_instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&delimiter)
+                );
+            }
+            assert!(
+                !payload.to_string().contains("report_task_done"),
+                "{payload}"
+            );
+            assert!(payload["acceptance_gate_notice"].is_null(), "{payload}");
+            let unsolicited = srv.rpc(
+                "tools/call",
+                Some(json!({
+                    "name": "report_task_done",
+                    "arguments": {"task_id": tid, "status": "completed", "summary": "attempt"}
+                })),
+            );
+            assert!(
+                unsolicited["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Use the final response format")
+            );
+        } else {
+            assert!(payload.get("nonce").is_none(), "{payload}");
+            assert!(reminder.contains("report_task_done"), "{payload}");
+            assert!(
+                payload["acceptance_gate_notice"]
+                    .as_str()
+                    .unwrap()
+                    .contains("acceptance_commands"),
+                "{payload}"
+            );
+        }
     }
 }
 

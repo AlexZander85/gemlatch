@@ -210,10 +210,10 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
-    /// Grace period in seconds when an Allow/Deny card is detected; 0 exits immediately.
+    /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
-    /// Disable automatic one-time nudge when DOM settles without report_task_done.
+    /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,
     /// Opt into parsing a matching-task_id GEMLATCH_DONE text sentinel as fallback (blocked when acceptance_commands are configured).

@@ -7,16 +7,19 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, list_targets};
 use crate::gemini_dom::{
-    DomSelectors, ensure_ui_mode, ensure_web_model_candidates, parse_sentinel, probe_page,
-    read_last_reply, send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates,
+    extract_nonce_result, parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up,
+    send_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
 use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus};
+use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
 
+use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
-    DelegateReport, ReportAssemblyInput, ReportContext, assemble_and_persist_reports,
-    build_final_report, build_human_report, compute_git_diff_stat, update_persisted_full_report,
+    DelegateReport, ReportAssemblyInput, ReportContext, ReportPersistence,
+    assemble_and_persist_reports, build_final_report, build_human_report, compute_git_diff_stat,
+    has_partial_output, update_persisted_full_report,
 };
 use super::review::run_cross_review;
 use super::session::{
@@ -25,32 +28,185 @@ use super::session::{
     is_specific_gemini_chat_url, load_session, maybe_update_session_chat_url,
     refresh_final_chat_url, save_session, select_or_open_tab,
 };
-use super::{DelegateError, DelegateErrorKind, DelegateOptions, EXIT_REVIEW_REJECTED};
+use super::{
+    DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
+    exit_reason_for_code,
+};
 
-struct WatchdogContext<'a> {
+struct DelegatePage<'a> {
     opts: &'a DelegateOptions,
-    cdp: &'a CdpClient,
+    cdp: CdpClient,
     selectors: &'a DomSelectors,
     task_id: &'a str,
-    last_seq: &'a mut u64,
-    baseline_replies: usize,
     current_url: String,
-    session: &'a mut DelegateSession,
-    last_saved_url: &'a mut String,
-    web_meta: &'a WebSessionMeta,
+    web_meta: WebSessionMeta,
     workspace_root: Option<&'a Path>,
     started: Instant,
 }
 
-struct FinishFallbackInput<'a> {
-    opts: &'a DelegateOptions,
-    task_id: &'a str,
-    started: Instant,
-    chat_url: Option<String>,
-    web_meta: &'a WebSessionMeta,
-    reply_text: &'a str,
-    envelope: Option<&'a TaskEnvelope>,
-    workspace_root: Option<&'a Path>,
+#[derive(Clone, Copy)]
+enum HumanBlock {
+    ApprovalCard,
+    Login,
+    CaptchaOrRateLimit,
+}
+
+impl HumanBlock {
+    fn from_probe(probe: &PageProbe) -> Option<Self> {
+        if probe.approval_card_visible {
+            Some(Self::ApprovalCard)
+        } else if probe.login_redirect {
+            Some(Self::Login)
+        } else if probe.captcha_or_rate_limit {
+            Some(Self::CaptchaOrRateLimit)
+        } else {
+            None
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ApprovalCard => "Gemini Web is showing an Allow/Deny approval card in Chrome.",
+            Self::Login => "Chrome redirected to Google login. Sign in to Gemini Web and retry.",
+            Self::CaptchaOrRateLimit => {
+                "Gemini Web displayed a captcha or rate-limit prompt. Resolve it in Chrome."
+            }
+        }
+    }
+}
+
+enum StartError {
+    NeedsHuman {
+        block: HumanBlock,
+        url: String,
+        last_reply_preview: String,
+    },
+    Delegate(DelegateError),
+}
+
+impl StartError {
+    fn from_dom(err: DomError) -> Self {
+        match err {
+            DomError::ApprovalRequired {
+                url,
+                last_reply_preview,
+            } => Self::NeedsHuman {
+                block: HumanBlock::ApprovalCard,
+                url,
+                last_reply_preview,
+            },
+            _ => Self::Delegate(classify_dom_error(err)),
+        }
+    }
+}
+
+impl DelegatePage<'_> {
+    fn report_context<'a>(&'a self, envelope: Option<&'a TaskEnvelope>) -> ReportContext<'a> {
+        ReportContext {
+            task_id: self.task_id,
+            started: self.started,
+            chat_url: Some(self.current_url.clone()),
+            web_meta: &self.web_meta,
+            requested_models: &self.opts.web_model_candidates,
+            envelope,
+            workspace_root: self.workspace_root,
+            report_path_override: self.opts.report_path.as_deref(),
+        }
+    }
+
+    async fn capture_reply(&self, fallback: &str) -> String {
+        match read_last_reply(&self.cdp, self.selectors).await {
+            Ok(reply) if !reply.is_empty() => reply,
+            _ => fallback.to_owned(),
+        }
+    }
+
+    async fn cdp_monitor_error(&self, err: DomError) -> DelegateError {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            cancel_remote(self.opts.port, self.task_id, false),
+        )
+        .await;
+        classify_dom_error(err)
+    }
+
+    fn session(&self, target_id: String) -> DelegateSession {
+        DelegateSession {
+            target_id,
+            chat_url: self.current_url.clone(),
+            mentioned_app: self.opts.mention.clone(),
+            ui_mode: self.web_meta.ui_mode.clone(),
+            web_model: self.web_meta.web_model.clone(),
+            updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        }
+    }
+
+    async fn finish_human(
+        &self,
+        envelope: Option<&TaskEnvelope>,
+        block: HumanBlock,
+        reply_preview: &str,
+    ) -> DelegateReport {
+        let approval_card = matches!(block, HumanBlock::ApprovalCard);
+        if approval_card {
+            eprintln!(
+                "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+            );
+            notify_approval_required();
+        }
+        let reason = block.reason();
+        let blockers = [reason.to_owned()];
+        let (_, reply) = tokio::join!(
+            finalize_remote(
+                self.opts.port,
+                self.task_id,
+                FinalizeRemoteInput {
+                    blockers: &blockers,
+                    approval_card,
+                    ..FinalizeRemoteInput::new(TaskStatus::NeedsHuman, reason)
+                }
+            ),
+            self.capture_reply(reply_preview),
+        );
+        build_human_report(&self.report_context(envelope), reason, reply)
+    }
+
+    fn observe_chat_url(
+        &mut self,
+        candidate: &str,
+        session: &mut DelegateSession,
+        last_saved_url: &mut String,
+    ) {
+        if !candidate.is_empty()
+            && (is_specific_gemini_chat_url(candidate)
+                || !is_specific_gemini_chat_url(&self.current_url))
+        {
+            self.current_url = candidate.to_owned();
+        }
+        maybe_update_session_chat_url(
+            self.opts.persist_session,
+            self.workspace_root,
+            session,
+            last_saved_url,
+            candidate,
+        );
+    }
+
+    async fn refresh_chat_url(
+        &mut self,
+        session: &mut DelegateSession,
+        last_saved_url: &mut String,
+    ) {
+        refresh_final_chat_url(
+            self.opts.persist_session,
+            &self.cdp,
+            &mut self.current_url,
+            self.workspace_root,
+            session,
+            last_saved_url,
+        )
+        .await;
+    }
 }
 
 pub(super) async fn execute_delegate_internal(
@@ -185,7 +341,6 @@ pub(super) async fn execute_delegate_internal(
     .await
     .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
     let task_id = submitted.task_id;
-    let mut last_seq = submitted.seq;
 
     let session = if opts.continue_chat {
         workspace_root.as_deref().and_then(load_session)
@@ -224,188 +379,42 @@ pub(super) async fn execute_delegate_internal(
         }
     };
 
-    let mut baseline_replies;
-    let mut current_url = target.url.clone();
-    let mut web_meta = WebSessionMeta::default();
-    let ready_deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        if let Ok(probe) = probe_page(&cdp, &selectors).await {
-            if !probe.url.is_empty() {
-                current_url = probe.url.clone();
+    let mut page = DelegatePage {
+        opts: &opts,
+        cdp,
+        selectors: &selectors,
+        task_id: &task_id,
+        current_url: target.url.clone(),
+        web_meta: WebSessionMeta::default(),
+        workspace_root: workspace_root.as_deref(),
+        started,
+    };
+    let baseline_replies = match page.prepare_and_send(session.as_ref(), skip_mention).await {
+        Ok(baseline_replies) => baseline_replies,
+        Err(StartError::NeedsHuman {
+            block,
+            url,
+            last_reply_preview,
+        }) => {
+            if !url.is_empty() {
+                page.current_url = url;
             }
-            if probe.login_redirect || probe.captcha_or_rate_limit {
-                let reason = if probe.login_redirect {
-                    "Chrome redirected to Google login; please sign in to gemini.google.com and retry."
-                } else {
-                    "Gemini Web displayed a captcha or rate-limit prompt; please resolve it in Chrome."
-                };
-                let _ = finalize_remote(
-                    opts.port,
-                    &task_id,
-                    FinalizeRemoteInput {
-                        status: TaskStatus::NeedsHuman,
-                        summary: Some(reason),
-                        changed_files: &[],
-                        verification: None,
-                        blockers: &[reason.to_owned()],
-                        questions: &[],
-                        abort_inflight: false,
-                    },
-                )
-                .await;
-                let report = build_human_report(
-                    &ReportContext {
-                        task_id: &task_id,
-                        started,
-                        chat_url: Some(current_url),
-                        web_meta: &web_meta,
-                        requested_models: &opts.web_model_candidates,
-                        envelope: None,
-                        workspace_root: workspace_root.as_deref(),
-                        report_path_override: opts.report_path.as_deref(),
-                    },
-                    reason,
-                );
-                return Ok(report);
+            let report = page.finish_human(None, block, &last_reply_preview).await;
+            if matches!(block, HumanBlock::ApprovalCard)
+                && opts.persist_session
+                && is_specific_gemini_chat_url(&page.current_url)
+                && let Some(root) = page.workspace_root
+            {
+                let _ = save_session(root, &page.session(target.id));
             }
-            let page_loaded = probe.ready_state.is_empty() || probe.ready_state == "complete";
-            let fresh_chat_ok =
-                opts.continue_chat || (probe.reply_count == 0 && !probe.url.starts_with("about:"));
-            if probe.input_ready && page_loaded && fresh_chat_ok {
-                baseline_replies = probe.reply_count;
-                web_meta.ui_mode = probe.ui_mode;
-                web_meta.web_model = probe.web_model;
-                break;
-            }
+            return Ok(report);
         }
-        if Instant::now() >= ready_deadline {
+        Err(StartError::Delegate(err)) => {
             let _ = cancel_remote(opts.port, &task_id, false).await;
-            return Err(DelegateError::new(
-                DelegateErrorKind::CdpUnavailable,
-                "Gemini Web input box did not become ready within 25s",
-            ));
+            return Err(err);
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-    // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
-    if let Some(req_mode) = opts.ui_mode.as_deref() {
-        if opts.continue_chat && web_meta.ui_mode.is_none() {
-            let saved_mode = session.as_ref().and_then(|s| s.ui_mode.as_deref());
-            if ui_mode_matches(saved_mode, req_mode) {
-                web_meta.ui_mode = saved_mode.map(str::to_owned);
-            } else {
-                let _ = cancel_remote(opts.port, &task_id, false).await;
-                return Err(DelegateError::new(
-                    DelegateErrorKind::GateMismatch,
-                    format!(
-                        "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
-                    ),
-                ));
-            }
-        } else {
-            match ensure_ui_mode(&cdp, &selectors, req_mode).await {
-                Ok(observed) => web_meta.ui_mode = Some(observed),
-                Err(err) => {
-                    let _ = cancel_remote(opts.port, &task_id, false).await;
-                    return Err(classify_dom_error(err));
-                }
-            }
-        }
-    }
-
-    if !opts.web_model_candidates.is_empty() {
-        match ensure_web_model_candidates(&cdp, &selectors, &opts.web_model_candidates).await {
-            Ok(observed) => web_meta.web_model = Some(observed),
-            Err(err) => {
-                let _ = cancel_remote(opts.port, &task_id, false).await;
-                return Err(classify_dom_error(err));
-            }
-        }
-    }
-
-    if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {
-        match probe_page(&cdp, &selectors).await {
-            Ok(verify) => {
-                if let Some(req_mode) = opts.ui_mode.as_deref()
-                    && (!opts.continue_chat || verify.ui_mode.is_some())
-                    && !ui_mode_matches(verify.ui_mode.as_deref(), req_mode)
-                {
-                    let _ = cancel_remote(opts.port, &task_id, false).await;
-                    return Err(DelegateError::new(
-                        DelegateErrorKind::GateMismatch,
-                        format!(
-                            "pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
-                            verify.ui_mode
-                        ),
-                    ));
-                }
-                if !opts.web_model_candidates.is_empty()
-                    && !opts
-                        .web_model_candidates
-                        .iter()
-                        .any(|c| web_model_matches(verify.web_model.as_deref(), c))
-                {
-                    let _ = cancel_remote(opts.port, &task_id, false).await;
-                    return Err(DelegateError::new(
-                        DelegateErrorKind::GateMismatch,
-                        format!(
-                            "pre-send verification failed for --web-model {:?} (observed: {:?})",
-                            opts.web_model_candidates, verify.web_model
-                        ),
-                    ));
-                }
-                if verify.ui_mode.is_some() {
-                    web_meta.ui_mode = verify.ui_mode;
-                }
-                if verify.web_model.is_some() {
-                    web_meta.web_model = verify.web_model;
-                }
-                baseline_replies = verify.reply_count;
-            }
-            Err(err) => {
-                let _ = cancel_remote(opts.port, &task_id, false).await;
-                return Err(DelegateError::new(
-                    DelegateErrorKind::CdpUnavailable,
-                    format!("pre-send verification probe failed: {err}"),
-                ));
-            }
-        }
-    }
-
-    let mention_to_use = if skip_mention {
-        None
-    } else {
-        opts.mention.as_deref()
     };
-    let trigger = if opts.allow_text_sentinel {
-        format!(
-            "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: GEMLATCH_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
-        )
-    } else {
-        format!(
-            "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
-        )
-    };
-    if let Err(err) = send_prompt(&cdp, &selectors, mention_to_use, &trigger).await {
-        let _ = cancel_remote(opts.port, &task_id, false).await;
-        return Err(DelegateError::new(
-            DelegateErrorKind::CdpUnavailable,
-            format!("failed to send trigger prompt: {err}"),
-        ));
-    }
-    if let Ok(probe) = probe_page(&cdp, &selectors).await
-        && !probe.url.is_empty()
-    {
-        current_url = probe.url;
-    }
-    let mut session_state = DelegateSession {
-        target_id: target.id.clone(),
-        chat_url: current_url.clone(),
-        mentioned_app: opts.mention.clone(),
-        ui_mode: web_meta.ui_mode.clone(),
-        web_model: web_meta.web_model.clone(),
-        updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-    };
+    let mut session_state = page.session(target.id);
     let mut last_saved_url = if is_specific_gemini_chat_url(&session_state.chat_url) {
         session_state.chat_url.clone()
     } else {
@@ -417,44 +426,180 @@ pub(super) async fn execute_delegate_internal(
         let _ = save_session(root, &session_state);
     }
 
-    let mut report = watchdog_loop(WatchdogContext {
-        opts: &opts,
-        cdp: &cdp,
-        selectors: &selectors,
-        task_id: &task_id,
-        last_seq: &mut last_seq,
+    let mut report = watchdog_loop(
+        page,
         baseline_replies,
-        current_url,
-        session: &mut session_state,
-        last_saved_url: &mut last_saved_url,
-        web_meta: &web_meta,
-        workspace_root: workspace_root.as_deref(),
-        started,
-    })
-    .await;
+        submitted.seq,
+        &mut session_state,
+        &mut last_saved_url,
+    )
+    .await?;
 
     if opts.cross_review && report.status == TaskStatus::Completed {
         let review = run_cross_review(&opts, &report, workspace_root.as_deref()).await;
         let rejected = opts.fail_on_review_blocker
             && (review.blocker_count > 0 || review.verdict.as_deref() == Some("CHANGES_REQUESTED"));
-        report.review = Some(review);
-        if rejected {
+        if review.status == exit_reason_for_code(EXIT_NEEDS_HUMAN) {
+            report.exit_code = EXIT_NEEDS_HUMAN;
+            report.exit_reason = review.status.clone();
+            report.action_required = review.summary.clone();
+        } else if rejected {
             report.exit_code = EXIT_REVIEW_REJECTED;
             report.exit_reason = "review_rejected".to_owned();
         }
-        update_persisted_full_report(
-            workspace_root.as_deref(),
-            opts.report_path.as_deref(),
-            &report,
-        );
+        report.review = Some(review);
+        update_persisted_full_report(&mut report);
     }
 
     Ok(report)
 }
 
-fn approval_card_appeared(approval_notified: &mut bool, visible: bool) -> bool {
-    let was_notified = std::mem::replace(approval_notified, visible);
-    visible && !was_notified
+impl DelegatePage<'_> {
+    async fn prepare_and_send(
+        &mut self,
+        session: Option<&DelegateSession>,
+        skip_mention: bool,
+    ) -> Result<usize, StartError> {
+        let Self {
+            opts,
+            cdp,
+            selectors,
+            task_id,
+            current_url,
+            web_meta,
+            ..
+        } = self;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut baseline_replies = loop {
+            let probe = observe_page(cdp, selectors)
+                .await
+                .map_err(StartError::from_dom)?
+                .value;
+            if let Some(block) = HumanBlock::from_probe(&probe) {
+                return Err(StartError::NeedsHuman {
+                    block,
+                    url: probe.url,
+                    last_reply_preview: probe.last_reply_preview,
+                });
+            }
+            if !probe.url.is_empty() {
+                current_url.clone_from(&probe.url);
+            }
+            let page_loaded = probe.ready_state.is_empty() || probe.ready_state == "complete";
+            let fresh_chat_ok =
+                opts.continue_chat || (probe.reply_count == 0 && !probe.url.starts_with("about:"));
+            if probe.input_ready && page_loaded && fresh_chat_ok {
+                web_meta.ui_mode = probe.ui_mode;
+                web_meta.web_model = probe.web_model;
+                break probe.reply_count;
+            }
+            if Instant::now() >= ready_deadline {
+                return Err(StartError::Delegate(DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    "Gemini Web input box did not become ready within 25s",
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        };
+        // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
+        if let Some(req_mode) = opts.ui_mode.as_deref() {
+            if opts.continue_chat && web_meta.ui_mode.is_none() {
+                let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
+                if ui_mode_matches(saved_mode, req_mode) {
+                    web_meta.ui_mode = saved_mode.map(str::to_owned);
+                } else {
+                    return Err(StartError::Delegate(DelegateError::new(
+                        DelegateErrorKind::GateMismatch,
+                        format!(
+                            "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
+                        ),
+                    )));
+                }
+            } else {
+                web_meta.ui_mode = Some(
+                    ensure_ui_mode(cdp, selectors, req_mode)
+                        .await
+                        .map_err(StartError::from_dom)?,
+                );
+            }
+        }
+
+        if !opts.web_model_candidates.is_empty() {
+            web_meta.web_model = Some(
+                ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates)
+                    .await
+                    .map_err(StartError::from_dom)?,
+            );
+        }
+
+        if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {
+            let verify = probe_unblocked_page(cdp, selectors)
+                .await
+                .map_err(StartError::from_dom)?;
+            if let Some(req_mode) = opts.ui_mode.as_deref()
+                && (!opts.continue_chat || verify.ui_mode.is_some())
+                && !ui_mode_matches(verify.ui_mode.as_deref(), req_mode)
+            {
+                return Err(StartError::Delegate(DelegateError::new(
+                    DelegateErrorKind::GateMismatch,
+                    format!(
+                        "pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
+                        verify.ui_mode
+                    ),
+                )));
+            }
+            if !opts.web_model_candidates.is_empty()
+                && !opts
+                    .web_model_candidates
+                    .iter()
+                    .any(|c| web_model_matches(verify.web_model.as_deref(), c))
+            {
+                return Err(StartError::Delegate(DelegateError::new(
+                    DelegateErrorKind::GateMismatch,
+                    format!(
+                        "pre-send verification failed for --web-model {:?} (observed: {:?})",
+                        opts.web_model_candidates, verify.web_model
+                    ),
+                )));
+            }
+            if verify.ui_mode.is_some() {
+                web_meta.ui_mode = verify.ui_mode;
+            }
+            if verify.web_model.is_some() {
+                web_meta.web_model = verify.web_model;
+            }
+            baseline_replies = verify.reply_count;
+        }
+
+        let mention_to_use = if skip_mention {
+            None
+        } else {
+            opts.mention.as_deref()
+        };
+        let trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
+            format!(
+                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
+            )
+        } else if opts.allow_text_sentinel {
+            format!(
+                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: GEMLATCH_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
+            )
+        } else {
+            format!(
+                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
+            )
+        };
+        send_prompt(cdp, selectors, mention_to_use, &trigger)
+            .await
+            .map_err(|err| match err {
+                DomError::ApprovalRequired { .. } => StartError::from_dom(err),
+                _ => StartError::Delegate(DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    format!("failed to send trigger prompt: {err}"),
+                )),
+            })?;
+        Ok(baseline_replies)
+    }
 }
 
 #[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
@@ -537,296 +682,375 @@ try {
     }
 }
 
-async fn watchdog_loop(mut ctx: WatchdogContext<'_>) -> DelegateReport {
-    let deadline = Instant::now() + Duration::from_secs(ctx.opts.timeout_sec.max(5));
-    let mut idle_samples = 0u8;
-    let mut last_idle_sample_at: Option<Instant> = None;
-    let mut last_reply_len = 0usize;
-    let mut nudged = false;
+#[derive(Default)]
+struct ReplyStability {
+    previous: Option<(usize, usize, u32, String)>,
+    idle_samples: u8,
+    last_idle_sample_at: Option<Instant>,
+}
+
+impl ReplyStability {
+    fn observe(&mut self, probe: &PageProbe, has_new_reply: bool, busy: bool) -> bool {
+        let same = self
+            .previous
+            .as_ref()
+            .is_some_and(|(count, len, fingerprint, preview)| {
+                *count == probe.reply_count
+                    && *len == probe.last_reply_len
+                    && *fingerprint == probe.last_reply_fingerprint
+                    && *preview == probe.last_reply_preview
+            });
+        self.previous = Some((
+            probe.reply_count,
+            probe.last_reply_len,
+            probe.last_reply_fingerprint,
+            probe.last_reply_preview.clone(),
+        ));
+        if busy || probe.generating || !has_new_reply || !same {
+            self.reset_idle();
+            return false;
+        }
+        if self
+            .last_idle_sample_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.idle_samples = self.idle_samples.saturating_add(1);
+            self.last_idle_sample_at = Some(Instant::now());
+        }
+        self.idle_samples >= 3
+    }
+
+    fn reset_idle(&mut self) {
+        self.idle_samples = 0;
+        self.last_idle_sample_at = None;
+    }
+
+    fn last_preview(&self) -> &str {
+        self.previous.as_ref().map_or("", |(_, _, _, text)| text)
+    }
+}
+
+fn available_reply<'a>(preview: &'a str, saved_reply: Option<&'a str>) -> &'a str {
+    if !preview.is_empty() {
+        preview
+    } else {
+        saved_reply.unwrap_or("")
+    }
+}
+
+async fn watchdog_loop(
+    mut page: DelegatePage<'_>,
+    mut baseline_replies: usize,
+    mut last_seq: u64,
+    session: &mut DelegateSession,
+    last_saved_url: &mut String,
+) -> Result<DelegateReport, DelegateError> {
+    let deadline = Instant::now() + Duration::from_secs(page.opts.timeout_sec.max(5));
+    let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
+    let mut stability = ReplyStability::default();
+    let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
-    let mut approval_since: Option<Instant> = None;
-    let mut approval_notified = false;
     let mut last_envelope: Option<TaskEnvelope> = None;
 
     loop {
         let iter_started = Instant::now();
-        if Instant::now() >= deadline {
-            refresh_final_chat_url(
-                ctx.opts.persist_session,
-                ctx.cdp,
-                &mut ctx.current_url,
-                ctx.workspace_root,
-                ctx.session,
-                ctx.last_saved_url,
-            )
-            .await;
-            let _ = finalize_remote(
-                ctx.opts.port,
-                ctx.task_id,
-                FinalizeRemoteInput {
-                    status: TaskStatus::TimedOut,
-                    summary: Some("Delegation exceeded --timeout-sec"),
-                    changed_files: &[],
-                    verification: None,
-                    blockers: &["Delegation exceeded --timeout-sec".into()],
-                    questions: &[],
-                    abort_inflight: true,
-                },
-            )
-            .await;
-            return build_final_report(
-                &ReportContext {
-                    task_id: ctx.task_id,
-                    started: ctx.started,
-                    chat_url: Some(ctx.current_url),
-                    web_meta: ctx.web_meta,
-                    requested_models: &ctx.opts.web_model_candidates,
-                    envelope: last_envelope.as_ref(),
-                    workspace_root: ctx.workspace_root,
-                    report_path_override: ctx.opts.report_path.as_deref(),
-                },
-                TaskStatus::TimedOut,
-                None,
-                Some("Delegation exceeded --timeout-sec".into()),
+        if iter_started >= deadline {
+            page.refresh_chat_url(session, last_saved_url).await;
+            let reason = "Delegation exceeded --timeout-sec";
+            let blockers = [reason.to_owned()];
+            let fallback =
+                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
+            let (_, reply) = tokio::join!(
+                finalize_remote(
+                    page.opts.port,
+                    page.task_id,
+                    FinalizeRemoteInput {
+                        blockers: &blockers,
+                        abort_inflight: true,
+                        ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
+                    }
+                ),
+                page.capture_reply(fallback),
             );
+            return Ok(build_final_report(
+                &page.report_context(last_envelope.as_ref()),
+                TaskStatus::TimedOut,
+                Some(reply),
+                Some(reason.into()),
+            ));
         }
 
         let wait_path = format!(
-            "/local/tasks/{}/wait?timeout_ms=2000&after_seq={}",
-            ctx.task_id, *ctx.last_seq
+            "/local/tasks/{}/wait?timeout_ms=2000&after_seq={last_seq}",
+            page.task_id
         );
-        let wait_fut = get_json::<TaskEnvelope>(ctx.opts.port, &wait_path, Duration::from_secs(5));
+        let wait_fut = async { Ok(observe_task(page.opts.port, &wait_path).await) };
+        // Break out even when the gateway long poll has yet to return.
         let probe_fut = async {
-            let result = probe_page(ctx.cdp, ctx.selectors).await;
-            // Alert as soon as the probe returns, even while the gateway long poll is pending.
-            if let Ok(probe) = &result
-                && approval_card_appeared(&mut approval_notified, probe.approval_card_visible)
-            {
-                eprintln!(
-                    "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
-                );
-                notify_approval_required();
+            match observe_page(&mut page.cdp, page.selectors).await {
+                Ok(probe) if probe.value.approval_card_visible => Err(probe.value),
+                result => Ok(result),
             }
-            result
         };
-
-        let (wait_res, probe_res) = tokio::select! {
+        let round = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                let _ = cancel_remote(ctx.opts.port, ctx.task_id, true).await;
-                return build_final_report(
-                    &ReportContext {
-                        task_id: ctx.task_id,
-                        started: ctx.started,
-                        chat_url: Some(ctx.current_url),
-                        web_meta: ctx.web_meta,
-                        requested_models: &ctx.opts.web_model_candidates,
-                        envelope: last_envelope.as_ref(),
-                        workspace_root: ctx.workspace_root,
-                        report_path_override: ctx.opts.report_path.as_deref(),
-                    },
+                let _ = cancel_remote(page.opts.port, page.task_id, true).await;
+                return Ok(build_final_report(
+                    &page.report_context(last_envelope.as_ref()),
                     TaskStatus::Cancelled,
                     None,
                     Some("Cancelled by Ctrl+C".into()),
-                );
+                ));
             }
-            pair = async { tokio::join!(wait_fut, probe_fut) } => pair,
+            result = async { tokio::try_join!(wait_fut, probe_fut) } => result,
+        };
+        let (wait_res, probe_res) = match round {
+            Ok(pair) => pair,
+            Err(probe) => {
+                page.observe_chat_url(&probe.url, session, last_saved_url);
+                let fallback =
+                    available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
+                return Ok(page
+                    .finish_human(last_envelope.as_ref(), HumanBlock::ApprovalCard, fallback)
+                    .await);
+            }
         };
 
-        if let Ok(env) = wait_res {
-            *ctx.last_seq = env.seq;
-            if env.task.status.is_terminal() {
-                refresh_final_chat_url(
-                    ctx.opts.persist_session,
-                    ctx.cdp,
-                    &mut ctx.current_url,
-                    ctx.workspace_root,
-                    ctx.session,
-                    ctx.last_saved_url,
-                )
-                .await;
-                let status = env.task.status;
-                return build_final_report(
-                    &ReportContext {
-                        task_id: ctx.task_id,
-                        started: ctx.started,
-                        chat_url: Some(ctx.current_url),
-                        web_meta: ctx.web_meta,
-                        requested_models: &ctx.opts.web_model_candidates,
-                        envelope: Some(&env),
-                        workspace_root: ctx.workspace_root,
-                        report_path_override: ctx.opts.report_path.as_deref(),
-                    },
-                    status,
-                    None,
-                    None,
-                );
-            }
-            last_envelope = Some(env);
+        if let Ok(probe) = &probe_res {
+            page.observe_chat_url(&probe.value.url, session, last_saved_url);
         }
-        let heartbeat_active = last_envelope.as_ref().is_some_and(|env| {
-            env.mcp_heartbeat.in_flight_calls > 0
-                || recent_activity(&env.mcp_heartbeat, Duration::from_secs(15))
-        });
 
-        if let Ok(probe) = probe_res {
-            if !probe.url.is_empty() {
-                if is_specific_gemini_chat_url(&probe.url)
-                    || !is_specific_gemini_chat_url(&ctx.current_url)
-                {
-                    ctx.current_url = probe.url.clone();
-                }
-                maybe_update_session_chat_url(
-                    ctx.opts.persist_session,
-                    ctx.workspace_root,
-                    ctx.session,
-                    ctx.last_saved_url,
-                    &probe.url,
-                );
-            }
-            if probe.login_redirect || probe.captcha_or_rate_limit {
-                let reason = if probe.login_redirect {
-                    "Session expired: redirected to Google login."
-                } else {
-                    "Gemini Web hit captcha or rate limit."
-                };
-                let _ = finalize_remote(
-                    ctx.opts.port,
-                    ctx.task_id,
-                    FinalizeRemoteInput {
-                        status: TaskStatus::NeedsHuman,
-                        summary: Some(reason),
-                        changed_files: &[],
-                        verification: None,
-                        blockers: &[reason.to_owned()],
-                        questions: &[],
-                        abort_inflight: false,
-                    },
+        let task =
+            wait_res.map_err(|err| classify_http_error(&err, "Gateway observation failed"))?;
+        let env = task.value;
+        last_seq = env.seq;
+        if env.task.status.is_terminal() {
+            page.refresh_chat_url(session, last_saved_url).await;
+            let status = env.task.status;
+            let reply = if has_partial_output(status) {
+                let preview = probe_res
+                    .as_ref()
+                    .map_or(stability.last_preview(), |p| &p.value.last_reply_preview);
+                Some(
+                    page.capture_reply(available_reply(preview, saved_partial_reply.as_deref()))
+                        .await,
                 )
-                .await;
-                return build_human_report(
-                    &ReportContext {
-                        task_id: ctx.task_id,
-                        started: ctx.started,
-                        chat_url: Some(ctx.current_url),
-                        web_meta: ctx.web_meta,
-                        requested_models: &ctx.opts.web_model_candidates,
-                        envelope: last_envelope.as_ref(),
-                        workspace_root: ctx.workspace_root,
-                        report_path_override: ctx.opts.report_path.as_deref(),
-                    },
-                    reason,
-                );
-            }
+            } else {
+                None
+            };
+            return Ok(build_final_report(
+                &page.report_context(Some(&env)),
+                status,
+                reply,
+                None,
+            ));
+        }
+        last_envelope = Some(env);
+        let probe = match probe_res {
+            Ok(probe) => probe,
+            Err(err) => return Err(page.cdp_monitor_error(err).await),
+        };
+        if task.recovered || probe.recovered {
+            stability.reset_idle();
+        }
+        let probe = probe.value;
+        let envelope = last_envelope.as_ref();
+        let fallback = available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
+        if let Some(block) = HumanBlock::from_probe(&probe) {
+            return Ok(page.finish_human(envelope, block, fallback).await);
+        }
 
-            let in_flight = last_envelope
-                .as_ref()
-                .map_or(0, |e| e.mcp_heartbeat.in_flight_calls);
-            if probe.approval_card_visible && in_flight == 0 {
-                let since = *approval_since.get_or_insert_with(Instant::now);
-                if ctx.opts.approval_timeout_sec == 0
-                    || since.elapsed() >= Duration::from_secs(ctx.opts.approval_timeout_sec)
-                {
-                    let reason = "Pending Allow/Deny approval card in Chrome timed out.";
-                    let _ = finalize_remote(
-                        ctx.opts.port,
-                        ctx.task_id,
-                        FinalizeRemoteInput {
-                            status: TaskStatus::NeedsHuman,
-                            summary: Some(reason),
-                            changed_files: &[],
-                            verification: None,
-                            blockers: &[reason.to_owned()],
-                            questions: &[],
-                            abort_inflight: false,
-                        },
-                    )
-                    .await;
-                    return build_human_report(
-                        &ReportContext {
-                            task_id: ctx.task_id,
-                            started: ctx.started,
-                            chat_url: Some(ctx.current_url),
-                            web_meta: ctx.web_meta,
-                            requested_models: &ctx.opts.web_model_candidates,
-                            envelope: last_envelope.as_ref(),
-                            workspace_root: ctx.workspace_root,
-                            report_path_override: ctx.opts.report_path.as_deref(),
-                        },
-                        reason,
-                    );
-                }
-                idle_samples = 0;
-                last_idle_sample_at = None;
+        let heartbeat_active = envelope.is_some_and(|env| {
+            env.mcp_heartbeat.in_flight_calls > 0
+                || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
+        });
+        let has_new_reply =
+            probe.reply_count > baseline_replies && (read_only || probe.last_reply_len > 0);
+        if !stability.observe(&probe, has_new_reply, heartbeat_active) {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            continue;
+        }
+
+        if read_only {
+            let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
+            let Some(nonce) = nonce else {
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
                 continue;
-            } else {
-                approval_since = None;
+            };
+            let Observation {
+                value: (latest, reply),
+                recovered,
+            } = match observe_reply(&mut page.cdp, page.selectors).await {
+                Ok(observation) => observation,
+                Err(err) => return Err(page.cdp_monitor_error(err).await),
+            };
+            if recovered {
+                stability.reset_idle();
             }
-
-            if heartbeat_active || probe.generating {
-                idle_samples = 0;
-                last_idle_sample_at = None;
-                last_reply_len = probe.last_reply_len;
+            page.observe_chat_url(&latest.url, session, last_saved_url);
+            if let Some(block) = HumanBlock::from_probe(&latest) {
+                let fallback = available_reply(&reply, saved_partial_reply.as_deref());
+                return Ok(page.finish_human(envelope, block, fallback).await);
+            }
+            if !stability.observe(&latest, latest.reply_count > baseline_replies, false) {
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
                 continue;
             }
-
-            let has_new_reply =
-                probe.reply_count > ctx.baseline_replies && probe.last_reply_len > 0;
-            if has_new_reply && probe.last_reply_len == last_reply_len {
-                if last_idle_sample_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                    idle_samples = idle_samples.saturating_add(1);
-                    last_idle_sample_at = Some(Instant::now());
-                }
-            } else {
-                idle_samples = 0;
-                last_idle_sample_at = None;
-                last_reply_len = probe.last_reply_len;
+            if let Some(result) = extract_nonce_result(&reply, nonce) {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_nonce_report(
+                    &page,
+                    envelope,
+                    TaskStatus::Completed,
+                    result,
+                    None,
+                )
+                .await);
+            }
+            if saved_partial_reply.is_some() {
+                let warning = "Gemini Web reply still lacks a valid nonce-delimited result after one follow-up.";
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_nonce_report(
+                    &page,
+                    envelope,
+                    TaskStatus::CompletedUnreported,
+                    warning,
+                    Some(reply),
+                )
+                .await);
             }
 
-            if idle_samples >= 3 {
-                if ctx.opts.nudge_once && !nudged {
-                    nudged = true;
-                    idle_samples = 0;
-                    last_idle_sample_at = None;
-                    nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
-                    let nudge = format!(
-                        "Please call report_task_done for task_id=\"{}\" now.",
-                        ctx.task_id
-                    );
-                    let _ = send_prompt(ctx.cdp, ctx.selectors, None, &nudge).await;
-                    continue;
+            let checkpoint = build_nonce_report(
+                &page.report_context(envelope),
+                TaskStatus::CompletedUnreported,
+                "Gemini Web reply lacks a valid nonce-delimited result.",
+                Some(reply.clone()),
+            );
+            if !checkpoint.saved_to_requested_path {
+                finalize_nonce_report(&page, &checkpoint.report).await;
+                return Ok(checkpoint.report);
+            }
+            let (open, close) = result_delimiters(nonce);
+            let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
+            match send_follow_up(&page.cdp, page.selectors, &nudge).await {
+                Ok(()) => {
+                    saved_partial_reply = Some(reply);
+                    baseline_replies = latest.reply_count;
+                    stability.reset_idle();
                 }
-                if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
-                    refresh_final_chat_url(
-                        ctx.opts.persist_session,
-                        ctx.cdp,
-                        &mut ctx.current_url,
-                        ctx.workspace_root,
-                        ctx.session,
-                        ctx.last_saved_url,
+                Err(DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                }) => {
+                    page.observe_chat_url(&url, session, last_saved_url);
+                    let fallback = available_reply(&last_reply_preview, Some(reply.as_str()));
+                    return Ok(page
+                        .finish_human(envelope, HumanBlock::ApprovalCard, fallback)
+                        .await);
+                }
+                Err(_) => {
+                    let warning = "Gemini Web reply lacks a valid nonce-delimited result and the follow-up could not be confirmed.";
+                    let latest_reply = page.capture_reply(&reply).await;
+                    return Ok(finish_nonce_report(
+                        &page,
+                        envelope,
+                        TaskStatus::CompletedUnreported,
+                        warning,
+                        Some(latest_reply),
                     )
-                    .await;
-                    let reply_text = read_last_reply(ctx.cdp, ctx.selectors)
-                        .await
-                        .unwrap_or_default();
-                    return finish_with_fallback(FinishFallbackInput {
-                        opts: ctx.opts,
-                        task_id: ctx.task_id,
-                        started: ctx.started,
-                        chat_url: Some(ctx.current_url),
-                        web_meta: ctx.web_meta,
-                        reply_text: &reply_text,
-                        envelope: last_envelope.as_ref(),
-                        workspace_root: ctx.workspace_root,
-                    })
-                    .await;
+                    .await);
                 }
             }
+            continue;
+        }
+
+        if page.opts.nudge_once && nudge_deadline.is_none() {
+            stability.reset_idle();
+            nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
+            let nudge = format!(
+                "Please call report_task_done for task_id=\"{}\" now.",
+                page.task_id
+            );
+            if let Err(DomError::ApprovalRequired {
+                url,
+                last_reply_preview,
+            }) = send_prompt(&page.cdp, page.selectors, None, &nudge).await
+            {
+                page.observe_chat_url(&url, session, last_saved_url);
+                return Ok(page
+                    .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
+                    .await);
+            }
+            continue;
+        }
+
+        if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
+            page.refresh_chat_url(session, last_saved_url).await;
+            return Ok(finish_with_fallback(&page, envelope, fallback).await);
         }
         sleep_remainder(iter_started, Duration::from_millis(500)).await;
     }
 }
+
+fn build_nonce_report(
+    ctx: &ReportContext<'_>,
+    status: TaskStatus,
+    summary: &str,
+    partial_reply: Option<String>,
+) -> ReportPersistence {
+    let risk_points = if partial_reply.is_some() {
+        vec![summary.to_owned()]
+    } else {
+        Vec::new()
+    };
+    assemble_and_persist_reports(
+        ctx,
+        status,
+        ReportAssemblyInput {
+            summary: summary.to_owned(),
+            git_stat: ctx
+                .workspace_root
+                .map(compute_git_diff_stat)
+                .unwrap_or_default(),
+            risk_points,
+            web_reply_excerpt: partial_reply,
+            allow_compact_excerpt: true,
+            ..Default::default()
+        },
+    )
+}
+
+async fn finish_nonce_report(
+    page: &DelegatePage<'_>,
+    envelope: Option<&TaskEnvelope>,
+    status: TaskStatus,
+    summary: &str,
+    partial_reply: Option<String>,
+) -> DelegateReport {
+    let report = build_nonce_report(
+        &page.report_context(envelope),
+        status,
+        summary,
+        partial_reply,
+    )
+    .report;
+    finalize_nonce_report(page, &report).await;
+    report
+}
+
+async fn finalize_nonce_report(page: &DelegatePage<'_>, report: &DelegateReport) {
+    let _ = finalize_remote(
+        page.opts.port,
+        page.task_id,
+        FinalizeRemoteInput {
+            blockers: &report.blockers,
+            risk_points: &report.risk_points,
+            ..FinalizeRemoteInput::new(report.status, &report.summary)
+        },
+    )
+    .await;
+}
+
 async fn sleep_remainder(started: Instant, min_interval: Duration) {
     let elapsed = started.elapsed();
     if elapsed < min_interval {
@@ -845,19 +1069,22 @@ fn recent_activity(hb: &McpHeartbeat, window: Duration) -> bool {
     elapsed.to_std().is_ok_and(|d| d < window)
 }
 
-async fn finish_with_fallback(input: FinishFallbackInput<'_>) -> DelegateReport {
-    let git_stat = input
+async fn finish_with_fallback(
+    page: &DelegatePage<'_>,
+    envelope: Option<&TaskEnvelope>,
+    reply_preview: &str,
+) -> DelegateReport {
+    let reply = read_last_reply(&page.cdp, page.selectors).await.ok();
+    let git_stat = page
         .workspace_root
         .map(compute_git_diff_stat)
         .unwrap_or_default();
-    if input.opts.allow_text_sentinel
-        && let Some(sentinel) = parse_sentinel(input.reply_text)
-        && sentinel.task_id.as_deref() == Some(input.task_id)
+    if page.opts.allow_text_sentinel
+        && let Some(sentinel) = reply.as_deref().and_then(parse_sentinel)
+        && sentinel.task_id.as_deref() == Some(page.task_id)
     {
-        let has_acceptance = !input.opts.acceptance_commands.is_empty()
-            || input
-                .envelope
-                .is_some_and(|e| !e.task.acceptance_commands.is_empty());
+        let has_acceptance = !page.opts.acceptance_commands.is_empty()
+            || envelope.is_some_and(|e| !e.task.acceptance_commands.is_empty());
         let mut risk_points = sentinel.risk_points;
         let mut blockers = sentinel.blockers;
         let status = if has_acceptance && sentinel.status == ReportStatus::Completed {
@@ -873,30 +1100,19 @@ async fn finish_with_fallback(input: FinishFallbackInput<'_>) -> DelegateReport 
             sentinel.status.into()
         };
         let _ = finalize_remote(
-            input.opts.port,
-            input.task_id,
+            page.opts.port,
+            page.task_id,
             FinalizeRemoteInput {
-                status,
-                summary: Some(&sentinel.summary),
                 changed_files: &sentinel.changed_files,
                 verification: sentinel.verification.as_deref(),
                 blockers: &blockers,
                 questions: &sentinel.questions,
-                abort_inflight: false,
+                ..FinalizeRemoteInput::new(status, &sentinel.summary)
             },
         )
         .await;
         return assemble_and_persist_reports(
-            &ReportContext {
-                task_id: input.task_id,
-                started: input.started,
-                chat_url: input.chat_url,
-                web_meta: input.web_meta,
-                requested_models: &input.opts.web_model_candidates,
-                envelope: input.envelope,
-                workspace_root: input.workspace_root,
-                report_path_override: input.opts.report_path.as_deref(),
-            },
+            &page.report_context(envelope),
             status,
             ReportAssemblyInput {
                 summary: sentinel.summary,
@@ -906,16 +1122,18 @@ async fn finish_with_fallback(input: FinishFallbackInput<'_>) -> DelegateReport 
                 risk_points,
                 questions: sentinel.questions,
                 blockers,
-                web_reply_excerpt: Some(input.reply_text.to_owned()),
+                web_reply_excerpt: reply,
                 action_required: None,
                 allow_compact_excerpt: false,
             },
-        );
+        )
+        .report;
     }
 
-    let trimmed = input.reply_text.trim();
-    let looks_like_question =
-        (trimmed.ends_with('?') || trimmed.ends_with('？')) && git_stat.trim().is_empty();
+    let looks_like_question = git_stat.trim().is_empty()
+        && reply
+            .as_deref()
+            .is_some_and(|text| text.trim_end().ends_with(['?', '？']));
     let status = if looks_like_question {
         TaskStatus::NeedsInput
     } else {
@@ -927,48 +1145,83 @@ async fn finish_with_fallback(input: FinishFallbackInput<'_>) -> DelegateReport 
         "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat."
     };
     let _ = finalize_remote(
-        input.opts.port,
-        input.task_id,
-        FinalizeRemoteInput {
-            status,
-            summary: Some(fallback_summary),
-            changed_files: &[],
-            verification: None,
-            blockers: &[],
-            questions: &[],
-            abort_inflight: false,
-        },
+        page.opts.port,
+        page.task_id,
+        FinalizeRemoteInput::new(status, fallback_summary),
     )
     .await;
     build_final_report(
-        &ReportContext {
-            task_id: input.task_id,
-            started: input.started,
-            chat_url: input.chat_url,
-            web_meta: input.web_meta,
-            requested_models: &input.opts.web_model_candidates,
-            envelope: input.envelope,
-            workspace_root: input.workspace_root,
-            report_path_override: input.opts.report_path.as_deref(),
-        },
+        &page.report_context(envelope),
         status,
-        Some(trimmed.to_owned()),
+        Some(reply.unwrap_or_else(|| reply_preview.to_owned())),
         None,
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{approval_card_appeared, desktop_notify_disabled};
+    use super::{
+        Duration, HumanBlock, Instant, PageProbe, ReplyStability, desktop_notify_disabled,
+    };
 
     #[test]
-    fn approval_card_alert_triggers_on_each_rising_edge() {
-        let mut notified = false;
-        assert!(!approval_card_appeared(&mut notified, false));
-        assert!(approval_card_appeared(&mut notified, true));
-        assert!(!approval_card_appeared(&mut notified, true));
-        assert!(!approval_card_appeared(&mut notified, false));
-        assert!(approval_card_appeared(&mut notified, true));
+    fn approval_card_takes_precedence_over_other_page_states() {
+        let probe = PageProbe {
+            approval_card_visible: true,
+            login_redirect: true,
+            captcha_or_rate_limit: true,
+            generating: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            HumanBlock::from_probe(&probe),
+            Some(HumanBlock::ApprovalCard)
+        ));
+    }
+
+    #[test]
+    fn reply_stability_requires_three_idle_samples_and_resets_on_content_changes() {
+        let mut stability = ReplyStability::default();
+        let mut probe = PageProbe {
+            generating: true,
+            reply_count: 1,
+            last_reply_len: 4,
+            last_reply_preview: "abcd".into(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(!stability.observe(&probe, true, false));
+        }
+        probe.generating = false;
+        assert!(!stability.observe(&probe, true, false));
+        stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!stability.observe(&probe, true, false));
+        probe.last_reply_preview = "efgh".into();
+        assert!(!stability.observe(&probe, true, false));
+        for expected in [false, false, true] {
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(stability.observe(&probe, true, false), expected);
+        }
+    }
+
+    #[test]
+    fn reply_stability_resets_when_only_the_full_reply_fingerprint_changes() {
+        let mut stability = ReplyStability::default();
+        let mut probe = PageProbe {
+            reply_count: 1,
+            last_reply_len: 300,
+            last_reply_fingerprint: 1,
+            last_reply_preview: "x".repeat(240),
+            ..Default::default()
+        };
+        assert!(!stability.observe(&probe, true, false));
+        for expected in [false, false, true] {
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(stability.observe(&probe, true, false), expected);
+        }
+        probe.last_reply_fingerprint = 2;
+        assert!(!stability.observe(&probe, true, false));
+        assert_eq!(stability.idle_samples, 0);
     }
 
     #[test]
