@@ -14,12 +14,14 @@ flowchart TD
     GW -->|"report_task_done -> <=3 KiB JSON + exit 0-7, 10-14"| AG
 ```
 
-**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `fs_mode`, `unrestricted_fs`; `gemlatch doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
-- `--enable-shell-exec` (`allow_shell_exec = true`): exposes `shell_exec` (9th tool; unrestricted OS shell, no rollback).
-- `--enable-delegate` (`enable_delegate = true`): exposes local task bus + `get_pending_task` & `report_task_done` (10 tools; 11 with shell).
+**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `read_image`, `extra_read_roots_count`, `fs_mode`, `unrestricted_fs`; `gemlatch doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
+- `--enable-shell-exec` (`allow_shell_exec = true`): exposes `shell_exec` (unrestricted OS shell, no rollback).
+- `--enable-delegate` (`enable_delegate = true`): exposes local task bus + `get_pending_task` & `report_task_done` (`10` tools; `11` with shell; `12` with both shell and `read_image`).
+- `--enable-read-image` (`allow_read_image = true`): exposes the read-only `read_image` MCP tool (PNG/JPEG/WebP/GIF `ImageContent`). Kept opt-in because Gemini Web Developer Mode's cloud MCP bridge currently strips `ImageContent` blocks from MCP tool responses; use `gemlatch delegate --attach <FILE>` to send local images into Gemini Web's native vision pipeline, or enable `read_image` for MCP clients that render `ImageContent` directly.
+- `--read-root <DIR|alias=DIR>` (`extra_read_roots` in `allowlist.toml`): repeatable external read-only directory allowlist for `read_image` and `delegate --attach` (`@alias/rel/path` display, never writable and never allowed as `shell_exec` / `acceptance_cwd`; startup rejects `/`, drive/UNC roots, `$HOME` unless `--allow-broad-read-root`, and any gateway control path).
 - `--unrestricted-fs` (`allow_unrestricted_fs = true`): allows absolute/cross-directory paths across the 8 native tools and `shell_exec` (including cross-directory snapshots/rollback) while keeping `allowlist.toml` and `secret.key` hard-blocked.
 
-## Built-in Tools (8 Default, up to 11 Opt-in)
+## Built-in Tools (8 Default, up to 12 Opt-in)
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
@@ -32,6 +34,7 @@ flowchart TD
 | `scoped_exec` | `destructiveHint: true` | Direct `Command::new` execution of an `allowlist.toml` preset (no shell, metacharacters blocked, `18s` hard timeout, `kill_on_drop`, output capped at first `4 KiB` + last `12 KiB`). |
 | `rollback_last` | `destructiveHint: true` | Atomically restores modified files' contents and permissions and deletes files created by the latest or specified `snapshot_id` from `.mcp-trash/` (supports cross-directory rollback in unrestricted mode with protected-path checks). |
 | `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default) or CMD; `subpath`, `60s` default / `300s` max timeout, UTF-8, process-tree kill, head/tail capture, JSON output; logged locally, no OS sandbox/rollback. |
+| `read_image` | `readOnlyHint: true` | **Opt-in (`--enable-read-image`).** Reads PNG/JPEG/WebP/GIF inside `--root` or `extra_read_roots` (`@alias/rel/path`) with TOCTOU-safe bounded streaming (default `2 MiB`, cap `8 MiB`, bypasses `96 KiB` text cap), pure-Rust magic-byte & dimension parsing (rejects SVG/HTML/HEIC/BMP/text), sensitive-filename blocklist, returning `[text metadata, ImageContent]`. Note: Gemini Web currently strips MCP `ImageContent`; use `delegate --attach` for Gemini Web vision. |
 | `get_pending_task` | `readOnlyHint: true` | **Opt-in (`--enable-delegate`).** Fetches active pending delegated task payload & constraints from local task bus (zero approval cards). |
 | `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits structured summary, changed files, verification, blockers/questions, waking `gemlatch delegate` immediately. |
 
@@ -45,6 +48,8 @@ max_response_bytes = 98304    # optional; read-only default 96 KiB (workspace_sn
 allow_shell_exec = false      # default off; or --enable-shell-exec (independent of scoped_exec allowlist)
 enable_delegate = false       # default off; or --enable-delegate
 allow_unrestricted_fs = false # default off; or --unrestricted-fs
+allow_read_image = false      # default off; or --enable-read-image
+# extra_read_roots = []       # optional array or [extra_read_roots] alias = "DIR" table (read-only)
 ```
 
 Shipped [`allowlist.toml`](../allowlist.toml) includes only non-mutating presets: `cargo_check` (`read_only = true`, `cargo check --message-format=short`, no extra args, valid `verify`), `cargo_test` (`cargo test`, extra args `^[a-zA-Z0-9_:\-]+$`, not a `verify` target), and `git_readonly` (`read_only = true`, `status/diff/log/branch` with `--no-ext-diff --no-textconv`, valid `verify`). Multi-language (`python`, `node`, `go`) and `writable` (`cargo_any`, `git_any` — 19 local subcommands, never snapshotted or valid `verify`) templates live in `examples/`. Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, `.sh`) and metacharacters are rejected in `scoped_exec` presets only (not `shell_exec`).

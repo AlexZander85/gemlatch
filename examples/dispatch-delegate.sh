@@ -9,6 +9,8 @@ MODE="new"
 TEMPLATE=""
 ACCEPTANCE=()
 ACCEPTANCE_NOTES=()
+ATTACH=()
+ATTACH_ANY=0
 ACCEPTANCE_CWD=""
 ACCEPTANCE_TIMEOUT_SEC=180
 MAX_ACCEPTANCE_RETRIES=3
@@ -42,6 +44,8 @@ while [[ $# -gt 0 ]]; do
     --template) TEMPLATE="$2"; shift 2 ;;
     --acceptance) ACCEPTANCE+=("$2"); shift 2 ;;
     --acceptance-note) ACCEPTANCE_NOTES+=("$2"); shift 2 ;;
+    --attach) ATTACH+=("$2"); shift 2 ;;
+    --attach-any) ATTACH_ANY=1; shift ;;
     --acceptance-cwd) ACCEPTANCE_CWD="$2"; shift 2 ;;
     --acceptance-timeout-sec) ACCEPTANCE_TIMEOUT_SEC="$2"; shift 2 ;;
     --max-acceptance-retries) MAX_ACCEPTANCE_RETRIES="$2"; shift 2 ;;
@@ -288,6 +292,14 @@ else
       CMD+=(--acceptance-note "$note_item")
     fi
   done
+  for attach_item in "${ATTACH[@]}"; do
+    if [[ -n "$attach_item" ]]; then
+      CMD+=(--attach "$attach_item")
+    fi
+  done
+  if [[ "$ATTACH_ANY" -eq 1 ]]; then
+    CMD+=(--attach-any)
+  fi
   if [[ -z "$ACCEPTANCE_CWD" && ${#ACCEPTANCE[@]} -gt 0 && "$IS_SUBDIR" -eq 1 && -n "$TARGET_REAL" ]]; then
     ACCEPTANCE_CWD="$TARGET_REAL"
   fi

@@ -41,7 +41,7 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 1. **通过 HTTPS 暴露本地网关**：启动 `gemlatch`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（手动运行位于 `./secret.key`，Windows `start.bat` / `scripts/start.ps1` 位于 `.runtime/secret.key`）拼为 `https://<你的域名>/mcp/<key>`。
 2. **打开 Gemini 网页端 Developer Mode**：将 Google 账号语言设为 English (US)，打开 [gemini.google.com](https://gemini.google.com)，在左侧边栏 **Preferences** 下进入 `</> Developer Mode`。
-3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 为 `10` 个，两者同开为 `11` 个）。
+3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
 5. **跑通首个子代理任务（可选）**：加 `--enable-delegate` 启动网关，以 `--remote-debugging-port=9222 --user-data-dir=<独立目录>` 启动已登录 Gemini 的 Chrome，运行 `gemlatch delegate --task-file task.md --mention <应用名> --new-chat --format json`。
 6. **接入主 Agent 自动外包**：运行 `gemlatch install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效。Windows 可直接双击 `start-delegate.bat` 同时启动模式二网关并自动拉起调试版 Chrome（首次从 8 工具切到 10 工具需在 Developer Mode 刷新保存一次）。
@@ -55,17 +55,17 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 ## 两种模式
 
 ### 本地 Coding Agent（默认安全模式）
-零浏览器自动化，100% 官方原生 Streamable HTTP MCP。默认开放 **8 个硬沙箱工具**（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、支持 `create: true` 的 `safe_patch`、`scoped_exec`、`rollback_last`），自带原子快照回滚与 `gemlatch workspace set <dir>` 零重启切项目，适合直接在 Gemini 网页端对话编程。详见 [docs/reference.md](docs/reference.md)。
+零浏览器自动化，100% 官方原生 Streamable HTTP MCP。默认开放 **8 个硬沙箱工具**（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、支持 `create: true` 的 `safe_patch`、`scoped_exec`、`rollback_last`），自带原子快照回滚、`gemlatch workspace set <dir>` 零重启切项目，以及可选外部只读目录 `--read-root <alias=DIR>` 与 opt-in `read_image`（供支持 MCP `ImageContent` 的客户端使用）。详见 [docs/reference.md](docs/reference.md)。
 
 ### 子代理模式（`--enable-delegate`）
-额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。运行 `gemlatch doctor` 可一键体检网关、delegate 模式、Chrome CDP 与 Gemini 登录/输入框就绪度。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，并支持通过 `gemlatch delegate --attach <FILE>` 安全上传本机图片、PDF 与文档直达 Gemini 网页端原生视觉能力，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。运行 `gemlatch doctor` 可一键体检网关、delegate 模式、Chrome CDP 与 Gemini 登录/输入框就绪度。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
 ## 文档索引
 
 | 文档 | 说明 |
 |---|---|
 | [docs/setup.md](docs/setup.md) | 预编译包、源码构建、Windows 脚本、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障 |
-| [docs/reference.md](docs/reference.md) | 双模式架构、11 个内置工具清单、`allowlist.toml` 配置、工具输出规范（`batch_read`/`shell_exec`/`git_diff`/TS 大纲）、安全与合规边界 |
+| [docs/reference.md](docs/reference.md) | 双模式架构、12 个内置工具清单（8 默认 + 4 选配）、`allowlist.toml` 与 `extra_read_roots` 配置、工具输出规范、安全与合规边界 |
 | [docs/delegate-guide.md](docs/delegate-guide.md) | 子代理 `delegate` 指南、Chrome 136 CDP 配置、`--ui-mode`/`--web-model` 门禁、验收门、交叉审查、批量队列、退出码与 `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |

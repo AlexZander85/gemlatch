@@ -20,6 +20,10 @@ param(
 
     [string[]]$AcceptanceNote = @(),
 
+    [string[]]$Attach = @(),
+
+    [switch]$AttachAny,
+
     [string]$AcceptanceCwd = '',
 
     [int]$AcceptanceTimeoutSec = 180,
@@ -300,6 +304,14 @@ if ($isBatch) {
         if (-not [string]::IsNullOrWhiteSpace($note)) {
             $baseArgs += @('--acceptance-note', $note)
         }
+    }
+    foreach ($file in $Attach) {
+        if (-not [string]::IsNullOrWhiteSpace($file)) {
+            $baseArgs += @('--attach', $file)
+        }
+    }
+    if ($AttachAny) {
+        $baseArgs += '--attach-any'
     }
     $effectiveAcceptanceCwd = $AcceptanceCwd.Trim()
     if ([string]::IsNullOrWhiteSpace($effectiveAcceptanceCwd) -and $Acceptance.Count -gt 0 -and $isSubdirOfRoot) {

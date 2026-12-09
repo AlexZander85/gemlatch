@@ -105,7 +105,7 @@ gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.1, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
@@ -120,7 +120,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.1, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
@@ -188,7 +188,26 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 - **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
 - **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
-- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合。
+- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合（单个任务项支持 `"attach": [...]` 与 `"attach_any": true/false`）。
+
+### 2.5 本地图片与文档附件（`--attach` / `--attach-any`）
+
+由于 Gemini Web Developer Mode 云端 MCP 桥当前会剥离 MCP 工具返回的 `ImageContent` 图像块，需要在 Gemini 网页端查看本机图片、截图、PDF 或文档时，请直接通过模式二原生附件通道上传：
+
+```powershell
+# 启动网关时配置只读外部目录白名单（严禁写入与作为命令 cwd）
+gemlatch --root D:\path\to\your\project --enable-delegate --read-root shots=C:\Users\you\Pictures\Screenshots
+
+# 派单时可重复传入 --attach（支持工作区路径、@alias/rel/path 与白名单内绝对路径）
+gemlatch delegate --prompt "分析这张 UI 截图与需求文档" --template recon --mention gemlatch --attach @shots/ui.png --attach docs/spec.pdf --format json
+
+# 确需上传白名单外文件或敏感文件名时，须显式传 --attach-any（网关控制文件仍永久禁止）
+gemlatch delegate --prompt "检查临时日志" --attach C:\temp\debug.log --attach-any --format json
+```
+
+- **安全边界（Fail-Closed）**：默认仅允许位于 `workspace_root ∪ extra_read_roots` 内、`<= 20 MiB` 的普通文件，禁止 `..` 穿越与符号链接逃逸，默认拦截 `.env*`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`*.pem`、`*.p12`、`*.key`；受保护网关控制文件（`allowlist.toml`、`secret.key`、`current-mcp-url.txt`、`.runtime`）即使传入 `--attach-any` 亦永久禁止。校验失败在触碰 Chrome 前即返回退出码 `1`。
+- **上传与就绪保障**：优先通过 CDP `Page.setInterceptFileChooserDialog` + 受信任点击触发 `Page.fileChooserOpened`（并回退 `DOM.querySelector`），上传后等待预览芯片渲染且加载动画消失再发 Prompt；超时或被网页拒绝返回退出码 `12`，绝不静默丢附件继续发消息。
+- **可选环境变量**：`GEMLATCH_ATTACH_TIMEOUT_SEC`（附件预览等待超时，默认 `30`，范围 `1..=120`）；`GEMLATCH_READY_TIMEOUT_SEC`（新标签页冷启动输入框就绪超时，默认 `60`，范围 `1..=300`）。
 
 ## 3. 退出码规范
 
@@ -222,6 +241,10 @@ approval_button = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]'
 mode_button = ['gem-segmented-button button', 'button[aria-pressed]']
 model_picker = ['button[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker"]']
 model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard-mode-option-"]', '[role="menuitem"]']
+upload_button = ['button[aria-label*="Upload & tools"]', 'button[aria-label*="Upload"]', 'button[aria-label*="Add files"]', 'button[aria-label*="上传"]', 'button[aria-label*="添加文件"]', 'button[data-test-id="open-upload-menu-button"]', 'button[data-test-id="local-images-files-uploader-button"]']
+upload_menu_item = ['.cdk-overlay-container gem-menu-item', '.cdk-overlay-container [role="menuitem"]', 'button[data-test-id="local-images-files-uploader-button"]', 'gem-menu-item', '[role="menuitem"]']
+file_input = ['input[type="file"][name="Filedata"]', 'images-files-uploader input[type="file"]', 'input[type="file"].hidden-file-input', 'input[type="file"]']
+attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]', '.file-preview-chip', 'file-preview', 'gem-media-attachment']
 ```
 
 ## 5. 开箱即用模板（省额委派规则与单回合派单脚本）

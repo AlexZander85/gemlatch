@@ -1,5 +1,24 @@
 # Changelog / 更新说明
 
+## 0.5.2 (2026-12-09)
+
+### ✨ 本机图片与文档多模态支持、三态只读白名单与 Gemini Web 线上稳定性关键修复
+
+- **模式二原生附件通道（`gemlatch delegate --attach <FILE>` / `--attach-any`）**：
+  - 支持在委派任务时通过 Chrome CDP 原生上传本机图片（PNG/JPEG/WebP/GIF 等）、PDF、文本与多文件附件直达 Gemini Web 视觉管线，兼容 `@alias/rel/path`、工作区相对路径与绝对路径，同步接入 `delegate-batch` 清单（`attach` / `attach_any`）及 `examples/dispatch-delegate.{ps1,sh}`（`-Attach` / `-AttachAny`、`--attach` / `--attach-any`）。
+  - **Fail-Closed 安全白名单**：默认仅允许 `workspace_root ∪ extra_read_roots` 内、`<= 20 MiB` 的普通文件，禁止 `..` 穿越与符号链接逃逸，默认拦截敏感文件名（`.env*`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`*.pem`、`*.p12`、`*.key`），且始终禁止受保护网关控制文件（`allowlist.toml`、`secret.key`、`current-mcp-url.txt`、`.runtime` — 即使传入 `--attach-any`）；自动剥离 Windows `\\?\` 前缀以兼容 Chrome `DOM.setFileInputFiles`。
+  - **高可靠上传与就绪校验**：优先采用 `Page.setInterceptFileChooserDialog` + 两步菜单受信任点击触发 `Page.fileChooserOpened`（任何退出路径均保证关闭拦截），并内置 `DOM.getDocument` → `DOM.querySelector` 回退与 `selectors.toml` 覆写（`upload_button` / `upload_menu_item` / `file_input` / `attachment_preview`）；发送 Prompt 前强制等待预览芯片就绪（无加载动画、图片 `complete && naturalWidth > 0`、无配额/错误弹窗，可通过 `GEMLATCH_ATTACH_TIMEOUT_SEC` 配置），失败直接返回确定性错误码（`1` / `12`），绝不静默丢附件继续发消息。
+- **三态 `SandboxPath` + `extra_read_roots` 只读目录白名单 + Opt-in `read_image` MCP 工具**：
+  - 彻底解耦读写与执行路径边界：`resolve_existing_in_root` 严锁 `--root`（供 `shell_exec`、`git_diff`、`safe_patch`、`acceptance_cwd` 使用），`resolve_existing_readable` 支持 `--read-root <DIR|alias=DIR>` 与 `allowlist.toml` 中 `extra_read_roots`（数组或 `[extra_read_roots]` 别名表），`resolve_for_write` 严禁写入外部只读目录；启动阶段 fail-closed 拒绝不存在目录、`/`、`C:\`、`$HOME`（除非显式 `--allow-broad-read-root`）及覆盖网关控制目录的配置；`/local/workspace` 热切完整保留 CLI 标志，并仅向本机回环暴露 `read_roots` 与 `protected_paths`。
+  - 新增标准 MCP 2025-11-25 多 `ContentBlock` 支持与 opt-in 只读工具 `read_image`（`--enable-read-image` / `allow_read_image = true`，`readOnlyHint: true`，默认 `2 MiB` / 硬顶 `8 MiB` TOCTOU 安全流式限读，纯 Rust 魔数校验与 PNG/JPEG/WebP/GIF 宽高解析，拒收 SVG/HTML/HEIC/BMP/文本，绕过 96 KiB `max_response_bytes`，`/health` 新增 `read_image` 与 `extra_read_roots_count`）。
+  - **重要实测说明**：经真机实测确认，Gemini Web Developer Mode 云端 MCP 桥当前会剥离工具返回的 `ImageContent` 图像块仅透传文本元数据，因此 `read_image` 保持 opt-in（适用于支持 MCP `ImageContent` 的客户端如 Claude Desktop / Cursor / Antigravity 及后续 Gemini 升级），**在 Gemini 网页端读图请使用 `gemlatch delegate --attach`**。
+- **Gemini Web 线上稳定性关键修复（Nano Banana 3 冷启动 & 内联 v2 审批卡 & 断线恢复）**：
+  - **内联审批卡片兼容**：适配 Gemini Web 将工具确认卡迁入 `message-content` 内联 `<remy-confirmation-card-v2>` 的前端变更，并过滤已禁用（`disabled` / `aria-disabled="true"`）的历史卡片，修复审批等待期间被误判完成并提前发送催促导致卡片取消的线上故障。
+  - **冷启动与重页加载优化**：新对话优先复用空闲 `/app` 标签页并切前台防浏览器节流，允许 `readyState == "interactive"` 在输入框与门禁控件就绪后提前放行，新增 `GEMLATCH_READY_TIMEOUT_SEC`（默认 `60s`）并在发前失败时自动关闭泄漏标签页。
+  - **审批/只读 Nonce 闭环与 CDP 重连加固**：引入 `src/delegate/monitor.rs` 与 `src/gemini_probe.js`，强化只读 `recon` / `review` nonce 定界提取、单次追问恢复、部分报告落盘以及 CDP 观测断线重连。
+- **开源协议迁移与测试隔离**：
+  - 自 `v0.5.1` 之后整体切换为 `GPL-3.0-only` 并新增 `NOTICE` 保留历史 MIT 归属声明；修复 `tests/core_tools.rs` 共享 `CARGO_TARGET_DIR` 竞争与 `tests/delegate_e2e.rs` 宿主 `GEMLATCH_*` 环境变量泄漏，全量测试增至 201 项。
+
 ## 0.5.1 (2026-12-05)
 
 ### ✨ 首跑闭环、一键接入主 Agent、Allow 实时提醒与社区 Linux `sh` 修复
