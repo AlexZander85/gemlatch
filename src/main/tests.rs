@@ -3,6 +3,7 @@ use axum::http::{HeaderMap, header::HOST};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -129,8 +130,11 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         key_file_path: key_file,
         allow_shell_exec: false,
         enable_delegate: false,
+        allow_read_image: false,
         unrestricted_fs: false,
         protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
     });
     let server = McpServer::from_shared(shared, guard, ToolOptions::default());
 
@@ -240,7 +244,96 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     )
     .await;
     assert!(resp6c.starts_with("HTTP/1.1 200"), "resp6c: {resp6c}");
+    assert!(
+        resp6c.contains("\"read_image\":false") && resp6c.contains("\"extra_read_roots_count\":0"),
+        "expected read_image and extra_read_roots_count in health: {resp6c}"
+    );
 
     shutdown.cancel();
     server_task.abort();
+}
+
+#[test]
+fn cli_parses_read_image_and_repeatable_read_roots() {
+    let cli = Cli::try_parse_from([
+        "gemlatch",
+        "--root",
+        ".",
+        "--enable-read-image",
+        "--allow-broad-read-root",
+        "--read-root",
+        r"D:\Shots",
+        "--read-root",
+        r"refs=E:\Refs\UI",
+    ])
+    .unwrap();
+    assert!(cli.enable_read_image);
+    assert!(cli.allow_broad_read_root);
+    assert_eq!(cli.read_roots, vec![r"D:\Shots", r"refs=E:\Refs\UI"]);
+    assert_eq!(
+        parse_read_root_arg(&cli.read_roots[0]).unwrap(),
+        gemlatch::sandbox::ReadRootSpec {
+            alias: None,
+            path: PathBuf::from(r"D:\Shots"),
+        }
+    );
+    assert_eq!(
+        parse_read_root_arg(&cli.read_roots[1]).unwrap(),
+        gemlatch::sandbox::ReadRootSpec {
+            alias: Some("refs".into()),
+            path: PathBuf::from(r"E:\Refs\UI"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
+    let dir = tempdir().unwrap();
+    let root1 = dir.path().join("root1");
+    let root2 = dir.path().join("root2");
+    let shots = dir.path().join("shots");
+    fs::create_dir_all(&root1).unwrap();
+    fs::create_dir_all(&root2).unwrap();
+    fs::create_dir_all(&shots).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let protected = vec![allowlist.clone(), key_file.clone()];
+    let cli_read_roots = vec![gemlatch::sandbox::ReadRootSpec {
+        alias: Some("shots".into()),
+        path: shots,
+    }];
+
+    let tools = AgentTools::new_with_read_options(
+        &root1,
+        &allowlist,
+        false,
+        protected.clone(),
+        cli_read_roots.clone(),
+        false,
+    )
+    .unwrap()
+    .with_read_image(true);
+    assert_eq!(tools.read_root_aliases(), vec!["@shots"]);
+    assert!(tools.allow_read_image());
+
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = WorkspaceManager {
+        current: shared,
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        allow_shell_exec: false,
+        enable_delegate: false,
+        allow_read_image: true,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots,
+        allow_broad_read_root: false,
+    };
+
+    manager.switch_root(&root2).await.unwrap();
+    let switched = manager.current_tools();
+    assert!(switched.allow_read_image());
+    assert_eq!(switched.read_root_aliases(), vec!["@shots"]);
 }

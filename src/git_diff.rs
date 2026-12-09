@@ -85,7 +85,9 @@ pub async fn diff(
             super::tools::reject_reserved_with_mode(Path::new(sub), true)
                 .map_err(|error| io::Error::other(error.to_string()))?;
         }
-        let resolved = sandbox.resolve_existing(sub).map_err(io::Error::other)?;
+        let resolved = sandbox
+            .resolve_existing_in_root(sub)
+            .map_err(io::Error::other)?;
         if resolved.is_file() {
             resolved
                 .parent()
@@ -95,7 +97,9 @@ pub async fn diff(
             resolved
         }
     } else {
-        sandbox.resolve_existing(".").map_err(io::Error::other)?
+        sandbox
+            .resolve_existing_in_root(".")
+            .map_err(io::Error::other)?
     };
 
     let raw_paths = args.paths.unwrap_or_default();

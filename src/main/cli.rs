@@ -43,8 +43,42 @@ pub(super) struct Cli {
     /// allowlist.toml and secret.key remain protected). Off by default.
     #[arg(long)]
     pub(super) unrestricted_fs: bool,
+    /// Opt into the `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images. Off by default.
+    #[arg(long)]
+    pub(super) enable_read_image: bool,
+    /// Repeatable extra read-only root directory for `read_image` (`DIR` or `alias=DIR`).
+    #[arg(long = "read-root", value_name = "DIR_OR_ALIAS_EQ_DIR")]
+    pub(super) read_roots: Vec<String>,
+    /// Allow broad `extra_read_roots` (filesystem/drive/UNC roots or `$HOME`). Off by default.
+    #[arg(long)]
+    pub(super) allow_broad_read_root: bool,
     #[arg(long)]
     pub(super) rotate_key: bool,
+}
+
+pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRootSpec, String> {
+    if raw.is_empty() {
+        return Err("--read-root value cannot be empty".into());
+    }
+    let eq_pos = raw.find('=');
+    let sep_pos = raw.find(['/', '\\']);
+    if let Some(eq) = eq_pos
+        && sep_pos.is_none_or(|sep| eq < sep)
+    {
+        let alias = &raw[..eq];
+        let dir = &raw[eq + 1..];
+        if alias.is_empty() || dir.is_empty() {
+            return Err(format!("invalid --read-root '{raw}': expected alias=DIR"));
+        }
+        return Ok(gemlatch::sandbox::ReadRootSpec {
+            alias: Some(alias.to_owned()),
+            path: PathBuf::from(dir),
+        });
+    }
+    Ok(gemlatch::sandbox::ReadRootSpec {
+        alias: None,
+        path: PathBuf::from(raw),
+    })
 }
 
 #[derive(Subcommand)]

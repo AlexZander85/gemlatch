@@ -280,4 +280,334 @@ mod mcp_tests {
             "unexpected skip.txt in: {output}"
         );
     }
+
+    fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&[0; 4]);
+        out
+    }
+
+    fn minimal_jpeg(sof_marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        out.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        out
+    }
+
+    fn minimal_webp_vp8(width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0u8; 30];
+        out[0..4].copy_from_slice(b"RIFF");
+        out[8..12].copy_from_slice(b"WEBP");
+        out[12..16].copy_from_slice(b"VP8 ");
+        out[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        out[26..28].copy_from_slice(&(width & 0x3FFF).to_le_bytes());
+        out[28..30].copy_from_slice(&(height & 0x3FFF).to_le_bytes());
+        out
+    }
+
+    fn minimal_webp_vp8l(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 25];
+        out[0..4].copy_from_slice(b"RIFF");
+        out[8..12].copy_from_slice(b"WEBP");
+        out[12..16].copy_from_slice(b"VP8L");
+        out[20] = 0x2F;
+        let bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14);
+        out[21..25].copy_from_slice(&bits.to_le_bytes());
+        out
+    }
+
+    fn minimal_webp_vp8x(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 30];
+        out[0..4].copy_from_slice(b"RIFF");
+        out[8..12].copy_from_slice(b"WEBP");
+        out[12..16].copy_from_slice(b"VP8X");
+        let w = width - 1;
+        let h = height - 1;
+        out[24] = (w & 0xFF) as u8;
+        out[25] = ((w >> 8) & 0xFF) as u8;
+        out[26] = ((w >> 16) & 0xFF) as u8;
+        out[27] = (h & 0xFF) as u8;
+        out[28] = ((h >> 8) & 0xFF) as u8;
+        out[29] = ((h >> 16) & 0xFF) as u8;
+        out
+    }
+
+    fn minimal_gif89a(width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::from(*b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        out
+    }
+
+    #[tokio::test]
+    async fn read_image_gating_formats_limits_and_isolation() {
+        use crate::sandbox::ReadRootSpec;
+        use crate::tools::{
+            ReadImageArgs, SafePatchArgs, ToolOptions, WorkspaceSnapshotArgs,
+            tool_definitions_with_options,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        let shots = directory.path().join("shots");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&shots).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        // Disabled by default -> omitted from list_tools and rejected with -32601
+        assert!(
+            tool_definitions_with_options(ToolOptions::default())
+                .iter()
+                .all(|t| t.name != "read_image")
+        );
+        let (_dir_safe, safe_server) = server();
+        let err = safe_server
+            .guarded_call(
+                CallToolRequestParams::new("read_image"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND);
+
+        // Enabled -> listed with readOnlyHint: true
+        let enabled_defs = tool_definitions_with_options(ToolOptions {
+            allow_shell_exec: false,
+            enable_delegate: false,
+            allow_read_image: true,
+        });
+        let read_image_def = enabled_defs
+            .iter()
+            .find(|t| t.name == "read_image")
+            .unwrap();
+        let wire = serde_json::to_value(read_image_def).unwrap();
+        assert_eq!(wire["annotations"]["readOnlyHint"], true);
+
+        let core = AgentTools::new_with_read_options(
+            &root,
+            &allowlist,
+            false,
+            vec![allowlist.clone()],
+            vec![ReadRootSpec {
+                alias: Some("shots".into()),
+                path: shots.clone(),
+            }],
+            false,
+        )
+        .unwrap()
+        .with_read_image(true);
+
+        // Write valid images in both root and @shots
+        let png_bytes = minimal_png(320, 240);
+        let jpg_sof0 = minimal_jpeg(0xC0, 640, 480);
+        let jpg_sof2 = minimal_jpeg(0xC2, 800, 600);
+        let webp_vp8 = minimal_webp_vp8(100, 50);
+        let webp_vp8l = minimal_webp_vp8l(120, 90);
+        let webp_vp8x = minimal_webp_vp8x(1920, 1080);
+        let gif_bytes = minimal_gif89a(64, 32);
+
+        fs::write(shots.join("ui.png"), &png_bytes).unwrap();
+        fs::write(root.join("base.jpg"), &jpg_sof0).unwrap();
+        fs::write(root.join("prog.jpg"), &jpg_sof2).unwrap();
+        fs::write(root.join("vp8.webp"), &webp_vp8).unwrap();
+        fs::write(root.join("vp8l.webp"), &webp_vp8l).unwrap();
+        fs::write(root.join("vp8x.webp"), &webp_vp8x).unwrap();
+        fs::write(root.join("anim.gif"), &gif_bytes).unwrap();
+
+        // Large PNG (> 96 KiB base64) to prove bypass of max_response_bytes
+        let mut big_png = minimal_png(1024, 1024);
+        big_png.resize(120 * 1024, 0xAA);
+        fs::write(root.join("big.png"), &big_png).unwrap();
+
+        // Disguised & sensitive files
+        fs::write(
+            root.join("fake.png"),
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+        )
+        .unwrap();
+        fs::write(root.join("fake.jpg"), b"<html><body>nope</body></html>").unwrap();
+        fs::write(root.join("bmp.bmp"), b"BM\x00\x00\x00\x00").unwrap();
+        fs::write(root.join("heic.heic"), b"\x00\x00\x00\x18ftypheic").unwrap();
+        fs::write(root.join("plain.txt"), b"hello world").unwrap();
+        fs::write(root.join("trunc.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        for sens in [
+            ".env",
+            ".env.local",
+            "id_rsa",
+            "cert.pem",
+            "secret.key",
+            "bundle.p12",
+        ] {
+            fs::write(shots.join(sens), &png_bytes).unwrap();
+        }
+
+        // Verify valid images via MCP server call_tool
+        let mcp = McpServer::new(core, ExecutionGuard::new());
+        let mut args_map = serde_json::Map::new();
+        args_map.insert(
+            "path".into(),
+            serde_json::Value::String("@shots/ui.png".into()),
+        );
+        let res = mcp
+            .guarded_call(
+                CallToolRequestParams::new("read_image").with_arguments(args_map),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let wire_res = serde_json::to_value(ServerResult::from(res)).unwrap();
+        assert_eq!(wire_res["isError"], false);
+        let content_arr = wire_res["content"].as_array().unwrap();
+        assert_eq!(content_arr.len(), 2);
+        let meta_text = content_arr[0]["text"].as_str().unwrap();
+        assert!(meta_text.contains("@shots/ui.png"), "{meta_text}");
+        assert!(meta_text.contains("320x240"), "{meta_text}");
+        assert!(meta_text.contains("image/png"), "{meta_text}");
+        assert_eq!(content_arr[1]["type"], "image");
+        assert_eq!(content_arr[1]["mimeType"], "image/png");
+        let b64_data = content_arr[1]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(b64_data).unwrap(), png_bytes);
+
+        let cancel = CancellationToken::new();
+        let c = mcp.core();
+        for (file, expected_mime, expected_dims) in [
+            ("base.jpg", "image/jpeg", "640x480"),
+            ("prog.jpg", "image/jpeg", "800x600"),
+            ("vp8.webp", "image/webp", "100x50"),
+            ("vp8l.webp", "image/webp", "120x90"),
+            ("vp8x.webp", "image/webp", "1920x1080"),
+            ("anim.gif", "image/gif", "64x32"),
+            ("big.png", "image/png", "1024x1024"),
+        ] {
+            let blocks = c
+                .read_image_inner(
+                    ReadImageArgs {
+                        path: file.into(),
+                        max_bytes: None,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(blocks.len(), 2);
+            let meta_val = serde_json::to_value(&blocks[0]).unwrap();
+            let meta = meta_val["text"].as_str().unwrap();
+            assert!(meta.contains(expected_mime), "{file}: {meta}");
+            assert!(meta.contains(expected_dims), "{file}: {meta}");
+        }
+
+        // Reject disguised, unsupported, truncated, and sensitive files
+        for bad in [
+            "fake.png",
+            "fake.jpg",
+            "bmp.bmp",
+            "heic.heic",
+            "plain.txt",
+            "trunc.png",
+            "@shots/.env",
+            "@shots/.env.local",
+            "@shots/id_rsa",
+            "@shots/cert.pem",
+            "@shots/secret.key",
+            "@shots/bundle.p12",
+        ] {
+            assert!(
+                c.read_image_inner(
+                    ReadImageArgs {
+                        path: bad.into(),
+                        max_bytes: None,
+                    },
+                    &cancel,
+                )
+                .is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // max_bytes checks
+        assert!(
+            c.read_image_inner(
+                ReadImageArgs {
+                    path: "base.jpg".into(),
+                    max_bytes: Some(0),
+                },
+                &cancel,
+            )
+            .is_err()
+        );
+        assert!(
+            c.read_image_inner(
+                ReadImageArgs {
+                    path: "base.jpg".into(),
+                    max_bytes: Some(8 * 1024 * 1024 + 1),
+                },
+                &cancel,
+            )
+            .is_err()
+        );
+        assert!(
+            c.read_image_inner(
+                ReadImageArgs {
+                    path: "big.png".into(),
+                    max_bytes: Some(1024),
+                },
+                &cancel,
+            )
+            .is_err()
+        );
+
+        // Security isolation: shell_exec cwd, safe_patch, workspace_snapshot, get_info
+        assert!(
+            crate::shell::resolve_cwd_with_sandbox(
+                &crate::sandbox::SandboxPath::new(&root)
+                    .unwrap()
+                    .with_read_roots(vec![ReadRootSpec {
+                        alias: Some("shots".into()),
+                        path: shots.clone(),
+                    }])
+                    .unwrap(),
+                Some("@shots"),
+            )
+            .is_err()
+        );
+        let patch_out = c
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![crate::tools::PatchEdit {
+                        path: "@shots/new.txt".into(),
+                        old_str: String::new(),
+                        new_str: "bad".into(),
+                        expect: None,
+                        create: true,
+                    }],
+                    verify: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(patch_out.starts_with("[ERROR]"), "{patch_out}");
+
+        let snap = c.workspace_snapshot(WorkspaceSnapshotArgs::default()).await;
+        assert!(snap.contains("@shots"), "{snap}");
+        assert!(
+            !snap.contains(&shots.to_string_lossy().to_string()),
+            "workspace_snapshot leaked raw host path: {snap}"
+        );
+        let info = mcp.get_info();
+        let instr = info.instructions.as_deref().unwrap();
+        assert!(instr.contains("@shots"), "{instr}");
+        assert!(
+            !instr.contains(&shots.to_string_lossy().to_string()),
+            "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
+        );
+    }
 }

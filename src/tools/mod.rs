@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
-use crate::sandbox::SandboxPath;
+use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
 use crate::state::WorkspaceLedger;
 use crate::task_bus::{ReportStatus, TaskBus};
@@ -47,12 +47,14 @@ pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_p
 pub struct ToolOptions {
     pub allow_shell_exec: bool,
     pub enable_delegate: bool,
+    pub allow_read_image: bool,
 }
 
 pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
     tool_definitions_with_options(ToolOptions {
         allow_shell_exec,
         enable_delegate: false,
+        allow_read_image: false,
     })
 }
 
@@ -156,6 +158,27 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
     }
+    if options.allow_read_image {
+        static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
+            let schema = schemars::schema_for!(ReadImageArgs).to_value();
+            Tool::new(
+                "read_image",
+                "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
+                schema
+                    .as_object()
+                    .expect("argument schema is an object")
+                    .clone(),
+            )
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(false),
+            )
+        });
+        tools.push(READ_IMAGE_DEFINITION.clone());
+    }
     tools
 }
 
@@ -167,6 +190,7 @@ pub struct McpServer {
     next_call: Arc<AtomicU64>,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    allow_read_image: bool,
 }
 
 struct HeartbeatGuard {
@@ -227,12 +251,14 @@ impl McpServer {
     pub fn new(core: AgentTools, guard: ExecutionGuard) -> Self {
         let allow_shell_exec = core.allow_shell_exec();
         let enable_delegate = core.enable_delegate();
+        let allow_read_image = core.allow_read_image();
         Self {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec,
             enable_delegate,
+            allow_read_image,
         }
     }
 
@@ -247,6 +273,7 @@ impl McpServer {
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
+            allow_read_image: options.allow_read_image,
         }
     }
 
@@ -271,10 +298,16 @@ impl McpServer {
         self.enable_delegate
     }
 
+    /// Whether this server advertises and permits the `read_image` tool.
+    pub fn allow_read_image(&self) -> bool {
+        self.allow_read_image
+    }
+
     pub fn tool_options(&self) -> ToolOptions {
         ToolOptions {
             allow_shell_exec: self.allow_shell_exec,
             enable_delegate: self.enable_delegate,
+            allow_read_image: self.allow_read_image,
         }
     }
 
@@ -310,6 +343,13 @@ impl McpServer {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 "delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true",
+                None,
+            ));
+        }
+        if request.name == "read_image" && !self.allow_read_image {
+            return Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "read_image is disabled; restart with --enable-read-image or set allow_read_image = true",
                 None,
             ));
         }
@@ -372,7 +412,7 @@ impl McpServer {
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
+                _ = cancel.cancelled() => Ok(ToolOutput::text("[ERROR] execution was cancelled".to_owned())),
                 output = async move {
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
@@ -386,30 +426,53 @@ impl McpServer {
                         }
                         tokio::select! {
                             biased;
-                            _ = worker_cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
+                            _ = worker_cancel.cancelled() => Ok(ToolOutput::text("[ERROR] execution was cancelled".to_owned())),
                             output = dispatch_tool(core, request, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
             }
         }).await;
-        let text = match output {
-            Ok(text) => text?,
-            Err(error) => {
-                format!("[ERROR] {error}; inspect workspace_snapshot before retrying a mutation")
-            }
+        let tool_output = match output {
+            Ok(res) => res?,
+            Err(error) => ToolOutput::text(format!(
+                "[ERROR] {error}; inspect workspace_snapshot before retrying a mutation"
+            )),
         };
-        let is_err = text.starts_with("[ERROR]");
         if let Some(hb) = heartbeat {
-            hb.finish(!is_err);
+            hb.finish(!tool_output.is_error);
         }
-        let content = vec![ContentBlock::text(text.clone())];
-        let result = if is_err {
-            CallToolResult::error(content)
+        let result = if tool_output.is_error {
+            CallToolResult::error(tool_output.content)
         } else {
-            CallToolResult::success(content)
+            CallToolResult::success(tool_output.content)
         };
         Ok(result.into())
+    }
+}
+
+struct ToolOutput {
+    content: Vec<ContentBlock>,
+    is_error: bool,
+}
+
+impl ToolOutput {
+    fn text(text: String) -> Self {
+        let is_error = text.starts_with("[ERROR]");
+        Self {
+            content: vec![ContentBlock::text(text)],
+            is_error,
+        }
+    }
+
+    fn blocks(result: ToolResult<Vec<ContentBlock>>) -> Self {
+        match result {
+            Ok(content) => Self {
+                content,
+                is_error: false,
+            },
+            Err(error) => Self::text(format!("[ERROR] {error}")),
+        }
     }
 }
 
@@ -430,23 +493,34 @@ async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
     cancel: CancellationToken,
-) -> Result<String, McpError> {
+) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
-        "workspace_snapshot" => core.bounded_read(
-            core.workspace_snapshot_inner(arguments(args)?, &cancel)
-                .await,
+        "workspace_snapshot" => ToolOutput::text(
+            core.bounded_read(
+                core.workspace_snapshot_inner(arguments(args)?, &cancel)
+                    .await,
+            ),
         ),
-        "code_outline" => core.bounded_read(core.code_outline_inner(arguments(args)?, &cancel)),
-        "code_search" => core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)),
-        "batch_read" => core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)),
-        "git_diff" => core.git_diff(arguments(args)?, cancel).await,
-        "shell_exec" => core.shell_exec(arguments(args)?, cancel).await,
-        "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
-        "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
-        "rollback_last" => core.rollback_last(arguments(args)?).await,
-        "get_pending_task" => core.get_pending_task(arguments(args)?),
-        "report_task_done" => core.report_task_done(arguments(args)?, cancel).await,
+        "code_outline" => {
+            ToolOutput::text(core.bounded_read(core.code_outline_inner(arguments(args)?, &cancel)))
+        }
+        "code_search" => {
+            ToolOutput::text(core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)))
+        }
+        "batch_read" => {
+            ToolOutput::text(core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)))
+        }
+        "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
+        "git_diff" => ToolOutput::text(core.git_diff(arguments(args)?, cancel).await),
+        "shell_exec" => ToolOutput::text(core.shell_exec(arguments(args)?, cancel).await),
+        "safe_patch" => ToolOutput::text(core.safe_patch(arguments(args)?, cancel).await),
+        "scoped_exec" => ToolOutput::text(core.scoped_exec(arguments(args)?, cancel).await),
+        "rollback_last" => ToolOutput::text(core.rollback_last(arguments(args)?).await),
+        "get_pending_task" => ToolOutput::text(core.get_pending_task(arguments(args)?)),
+        "report_task_done" => {
+            ToolOutput::text(core.report_task_done(arguments(args)?, cancel).await)
+        }
         _ => {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -467,10 +541,18 @@ impl ServerHandler for McpServer {
         if self.enable_delegate {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
         }
-        if self.core().is_unrestricted() {
+        let core = self.core();
+        if core.is_unrestricted() {
             instructions.push_str(
                 " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
             );
+        }
+        let aliases = core.read_root_aliases();
+        if !aliases.is_empty() {
+            instructions.push_str(&format!(
+                " [extra_read_roots (read_image only): {}]",
+                aliases.join(", ")
+            ));
         }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
@@ -523,6 +605,7 @@ pub struct AgentTools {
     mutation: tokio::sync::Mutex<()>,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    allow_read_image: bool,
     task_bus: Option<Arc<TaskBus>>,
 }
 
@@ -537,20 +620,43 @@ impl AgentTools {
         cli_unrestricted_fs: bool,
         protected_paths: Vec<PathBuf>,
     ) -> ToolResult<Self> {
+        Self::new_with_read_options(
+            root,
+            allowlist,
+            cli_unrestricted_fs,
+            protected_paths,
+            Vec::new(),
+            false,
+        )
+    }
+
+    pub fn new_with_read_options(
+        root: impl AsRef<Path>,
+        allowlist: impl AsRef<Path>,
+        cli_unrestricted_fs: bool,
+        protected_paths: Vec<PathBuf>,
+        cli_read_roots: Vec<ReadRootSpec>,
+        allow_broad_read_root: bool,
+    ) -> ToolResult<Self> {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
         let executor =
             AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
         let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
+        let mut combined_read_roots = executor.extra_read_roots().to_vec();
+        combined_read_roots.extend(cli_read_roots);
         let sandbox = SandboxPath::new(root)?
             .with_unrestricted(unrestricted)
-            .with_protected_paths(protected_paths.clone());
+            .with_allow_broad_read_root(allow_broad_read_root)
+            .with_protected_paths(protected_paths.clone())
+            .with_read_roots(combined_read_roots)?;
         let snapshots = SnapshotManager::with_sandbox(sandbox.clone());
         let ledger = WorkspaceLedger::load(root)?
             .with_unrestricted(unrestricted)
             .with_protected_paths(protected_paths);
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
+        let allow_read_image = executor.allow_read_image();
         Ok(Self {
             sandbox,
             snapshots,
@@ -560,6 +666,7 @@ impl AgentTools {
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
+            allow_read_image,
             task_bus: if enable_delegate {
                 Some(Arc::new(
                     TaskBus::load(root)?.with_unrestricted(unrestricted),
@@ -589,6 +696,23 @@ impl AgentTools {
 
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
+    }
+
+    pub fn allow_read_image(&self) -> bool {
+        self.allow_read_image
+    }
+
+    pub fn with_read_image(mut self, enabled: bool) -> Self {
+        self.allow_read_image = enabled;
+        self
+    }
+
+    pub fn read_roots(&self) -> &[ReadRoot] {
+        self.sandbox.read_roots()
+    }
+
+    pub fn read_root_aliases(&self) -> Vec<String> {
+        self.sandbox.read_root_aliases()
     }
 
     pub fn with_delegate(mut self, enabled: bool) -> ToolResult<Self> {

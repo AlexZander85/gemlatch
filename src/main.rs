@@ -62,23 +62,40 @@ async fn run(cli: Cli) -> AppResult<()> {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
     };
-    let protected_paths = vec![allowlist.clone(), key_file.clone()];
-    // Safe-by-default: shell_exec, delegate, and unrestricted_fs are on only when allowlist or CLI opts in.
-    let tools = AgentTools::new_with_options(
+    let cli_read_roots = cli
+        .read_roots
+        .iter()
+        .map(|raw| parse_read_root_arg(raw))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
+    for base in [&allowlist, &key_file] {
+        if let Some(parent) = base.parent() {
+            protected_paths.push(parent.join("current-mcp-url.txt"));
+            protected_paths.push(parent.join(".runtime"));
+        }
+    }
+    // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
+    let tools = AgentTools::new_with_read_options(
         &root,
         &allowlist,
         cli.unrestricted_fs,
         protected_paths.clone(),
+        cli_read_roots.clone(),
+        cli.allow_broad_read_root,
     )?;
     let unrestricted_fs = tools.is_unrestricted();
     let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
+    let allow_read_image = tools.allow_read_image() || cli.enable_read_image;
     let tools = tools
         .with_shell_exec(allow_shell_exec)
+        .with_read_image(allow_read_image)
         .with_delegate(enable_delegate)?;
     let tool_options = ToolOptions {
         allow_shell_exec,
         enable_delegate,
+        allow_read_image,
     };
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
@@ -93,8 +110,11 @@ async fn run(cli: Cli) -> AppResult<()> {
         key_file_path: key_file,
         allow_shell_exec,
         enable_delegate,
+        allow_read_image,
         unrestricted_fs,
         protected_paths,
+        cli_read_roots,
+        allow_broad_read_root: cli.allow_broad_read_root,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
     let router = app(server, manager, key, address.port(), shutdown.clone());

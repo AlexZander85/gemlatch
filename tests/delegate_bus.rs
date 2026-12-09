@@ -437,6 +437,7 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
     let defs = gemlatch::tools::tool_definitions_with_options(gemlatch::tools::ToolOptions {
         allow_shell_exec: false,
         enable_delegate: tools.enable_delegate(),
+        allow_read_image: false,
     });
     assert_eq!(defs.len(), 10);
 }

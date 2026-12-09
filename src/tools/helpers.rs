@@ -108,7 +108,7 @@ pub(crate) fn reject_reserved_with_mode(path: &Path, unrestricted: bool) -> Tool
     Ok(())
 }
 
-fn reject_external_reserved(path: &Path) -> ToolResult<()> {
+pub(super) fn reject_external_reserved(path: &Path) -> ToolResult<()> {
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
@@ -163,7 +163,9 @@ pub(super) fn read_text(path: &Path) -> ToolResult<String> {
         return Err(problem("file exceeds 8MiB safety limit; narrow the input"));
     }
     if bytes.contains(&0) {
-        return Err(problem("binary file is not supported by this text tool"));
+        return Err(problem(
+            "binary file is not supported by this text tool (use read_image for supported PNG/JPEG/WebP/GIF images if enabled)",
+        ));
     }
     Ok(String::from_utf8(bytes)?)
 }

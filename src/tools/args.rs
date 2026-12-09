@@ -44,6 +44,14 @@ pub struct BatchReadArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ReadImageArgs {
+    pub path: String,
+    /// Maximum image bytes to read (default 2 MiB, hard cap 8 MiB).
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PatchEdit {
     pub path: String,
     pub old_str: String,

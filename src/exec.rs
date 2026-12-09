@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::Deserialize;
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{CaptureMode, run_with_capture};
-use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
+use crate::sandbox::{ReadRootSpec, SandboxError, SandboxPath, strip_verbatim_prefix};
 
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 18_000;
 const HEAD_BYTES: usize = 4096;
@@ -51,7 +53,61 @@ struct AllowlistConfig {
     /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
     #[serde(default)]
     allow_unrestricted_fs: bool,
+    /// Opt-in `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images.
+    #[serde(default)]
+    allow_read_image: bool,
+    /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
+    #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
+    extra_read_roots: Vec<ReadRootSpec>,
     presets: BTreeMap<String, PresetConfig>,
+}
+
+fn deserialize_extra_read_roots<'de, D>(deserializer: D) -> Result<Vec<ReadRootSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ExtraReadRootsVisitor;
+
+    impl<'de> Visitor<'de> for ExtraReadRootsVisitor {
+        type Value = Vec<ReadRootSpec>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("an array of directory paths or a table mapping aliases to paths")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut roots = Vec::new();
+            while let Some(path) = seq.next_element::<String>()? {
+                roots.push(ReadRootSpec {
+                    alias: None,
+                    path: PathBuf::from(path),
+                });
+            }
+            Ok(roots)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut entries = BTreeMap::new();
+            while let Some((alias, path)) = map.next_entry::<String, String>()? {
+                entries.insert(alias, path);
+            }
+            Ok(entries
+                .into_iter()
+                .map(|(alias, path)| ReadRootSpec {
+                    alias: Some(alias),
+                    path: PathBuf::from(path),
+                })
+                .collect())
+        }
+    }
+
+    deserializer.deserialize_any(ExtraReadRootsVisitor)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -87,6 +143,8 @@ pub struct AllowlistExecutor {
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_unrestricted_fs: bool,
+    allow_read_image: bool,
+    extra_read_roots: Vec<ReadRootSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +263,8 @@ impl AllowlistExecutor {
             allow_shell_exec: config.allow_shell_exec,
             enable_delegate: config.enable_delegate,
             allow_unrestricted_fs: config.allow_unrestricted_fs,
+            allow_read_image: config.allow_read_image,
+            extra_read_roots: config.extra_read_roots,
         })
     }
 
@@ -226,6 +286,16 @@ impl AllowlistExecutor {
     /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
     pub fn allow_unrestricted_fs(&self) -> bool {
         self.allow_unrestricted_fs
+    }
+
+    /// Whether `read_image` was explicitly enabled in allowlist.toml.
+    pub fn allow_read_image(&self) -> bool {
+        self.allow_read_image
+    }
+
+    /// Extra read-only root specs configured in allowlist.toml.
+    pub fn extra_read_roots(&self) -> &[ReadRootSpec] {
+        &self.extra_read_roots
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
@@ -994,6 +1064,50 @@ mod tests {
             executor
                 .validate("mypy_check", &["src/app.py".into()])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn allowlist_parses_read_image_and_extra_read_roots_array_and_table() {
+        let base = include_str!("../allowlist.toml");
+        let array_src = format!(
+            "allow_read_image = true\nextra_read_roots = [\"D:/Shots\", \"E:/Refs\"]\n{base}"
+        );
+        let (_t1, r1, p1) = config(&array_src);
+        let ex1 = AllowlistExecutor::load(&r1, p1).unwrap();
+        assert!(ex1.allow_read_image());
+        assert_eq!(
+            ex1.extra_read_roots(),
+            &[
+                ReadRootSpec {
+                    alias: None,
+                    path: PathBuf::from("D:/Shots"),
+                },
+                ReadRootSpec {
+                    alias: None,
+                    path: PathBuf::from("E:/Refs"),
+                },
+            ]
+        );
+
+        let table_src = format!(
+            "allow_read_image = false\n{base}\n[extra_read_roots]\nshots = \"D:/Shots\"\nrefs = \"E:/Refs\"\n"
+        );
+        let (_t2, r2, p2) = config(&table_src);
+        let ex2 = AllowlistExecutor::load(&r2, p2).unwrap();
+        assert!(!ex2.allow_read_image());
+        assert_eq!(
+            ex2.extra_read_roots(),
+            &[
+                ReadRootSpec {
+                    alias: Some("refs".into()),
+                    path: PathBuf::from("E:/Refs"),
+                },
+                ReadRootSpec {
+                    alias: Some("shots".into()),
+                    path: PathBuf::from("D:/Shots"),
+                },
+            ]
         );
     }
 }

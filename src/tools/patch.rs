@@ -263,7 +263,7 @@ impl AgentTools {
         for (index, (file, temporary)) in files.iter().zip(staged).enumerate() {
             let write_result = (|| -> ToolResult<()> {
                 if file.existed {
-                    if self.sandbox.resolve_existing(&file.path)? != file.path
+                    if self.sandbox.resolve_existing_in_root(&file.path)? != file.path
                         || fs::read(&file.path)? != file.original.as_bytes()
                     {
                         return Err(problem(format!(
@@ -347,7 +347,7 @@ struct PreparedFile {
 fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult<()> {
     for file in files {
         if file.existed {
-            if sandbox.resolve_existing(&file.path)? != file.path
+            if sandbox.resolve_existing_in_root(&file.path)? != file.path
                 || fs::read(&file.path)? != file.original.as_bytes()
             {
                 return Err(problem(format!(

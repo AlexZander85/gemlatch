@@ -142,7 +142,9 @@ pub(crate) fn resolve_cwd_with_sandbox(
     } else {
         validate_relative_subpath(relative)?;
     }
-    let cwd = sandbox.resolve_existing(relative).map_err(sandbox_error)?;
+    let cwd = sandbox
+        .resolve_existing_in_root(relative)
+        .map_err(sandbox_error)?;
     if !cwd.is_dir() {
         return Err(invalid("subpath must name an existing directory"));
     }

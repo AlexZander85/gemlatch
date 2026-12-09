@@ -8,7 +8,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::exec::AllowlistExecutor;
-use gemlatch::sandbox::strip_verbatim_prefix;
+use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
 use gemlatch::tools::{AgentTools, McpServer, tool_definitions_with_options};
 use rmcp::transport::streamable_http_server::{
@@ -62,19 +62,25 @@ pub(super) struct WorkspaceManager {
     pub(super) key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
+    pub(super) allow_read_image: bool,
     pub(super) unrestricted_fs: bool,
     pub(super) protected_paths: Vec<PathBuf>,
+    pub(super) cli_read_roots: Vec<ReadRootSpec>,
+    pub(super) allow_broad_read_root: bool,
 }
 
 impl WorkspaceManager {
-    fn current_tools(&self) -> Arc<AgentTools> {
+    pub(super) fn current_tools(&self) -> Arc<AgentTools> {
         self.current
             .read()
             .expect("workspace RwLock poisoned")
             .clone()
     }
 
-    async fn switch_root(&self, new_root: &Path) -> Result<Value, (StatusCode, Json<Value>)> {
+    pub(super) async fn switch_root(
+        &self,
+        new_root: &Path,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
         let _switch_guard = self.switch_lock.lock().await;
         let current = self.current_tools();
         if let Some(bus) = current.task_bus() {
@@ -146,11 +152,13 @@ impl WorkspaceManager {
         }
 
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
-        let next_tools = AgentTools::new_with_options(
+        let next_tools = AgentTools::new_with_read_options(
             new_root,
             &self.allowlist_path,
             self.unrestricted_fs,
             self.protected_paths.clone(),
+            self.cli_read_roots.clone(),
+            self.allow_broad_read_root,
         )
         .map_err(|error| {
             (
@@ -162,6 +170,7 @@ impl WorkspaceManager {
             )
         })?
         .with_shell_exec(self.allow_shell_exec)
+        .with_read_image(self.allow_read_image)
         .with_delegate(self.enable_delegate)
         .map_err(|error| {
             (
@@ -217,6 +226,7 @@ pub(super) fn app_with_max_mcp_body(
 ) -> Router {
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
+    let allow_read_image = server.allow_read_image();
     let tool_count = tool_definitions_with_options(server.tool_options()).len();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -267,6 +277,8 @@ pub(super) fn app_with_max_mcp_body(
                     "tools": tool_count,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
+                    "read_image": allow_read_image,
+                    "extra_read_roots_count": tools.read_roots().len(),
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
