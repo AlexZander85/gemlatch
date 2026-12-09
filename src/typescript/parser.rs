@@ -1,3 +1,5 @@
+use crate::symbols::Symbol;
+
 use super::lexer::{Kind, Token};
 
 pub(super) struct Parser<'a> {
@@ -267,7 +269,7 @@ impl<'a> Parser<'a> {
         i
     }
 
-    pub(super) fn declaration(&self, start: usize, out: &mut Vec<String>) -> Option<usize> {
+    pub(super) fn declaration(&self, start: usize, out: &mut Vec<Symbol>) -> Option<usize> {
         let limit = self.tokens.len();
         let prefix = self.decorators_end(start, limit);
         let mut i = prefix;
@@ -289,12 +291,22 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let body = self.body_start(i + 1, limit)?;
-                self.emit(i, prefix, body, "", out);
                 let close = self.mates[body];
-                if kind == "class" && close < limit {
-                    self.class_members(body + 1, close, out);
+                let end = self.after_group(body, limit);
+                let name = if self.word(i + 1) {
+                    self.text(i + 1)
+                } else {
+                    "default"
+                };
+                let mut symbol = self.symbol((i, prefix, body, end), name.into(), exported);
+                if kind != "class" {
+                    symbol.signature_hash = symbol.full_hash;
                 }
-                Some(self.after_group(body, limit))
+                out.push(symbol);
+                if kind == "class" && close < limit {
+                    self.class_members(body + 1, close, (name, exported), out);
+                }
+                Some(end)
             }
             "type" if self.word(i + 1) => {
                 let end = self.statement_end(prefix, limit);
@@ -304,13 +316,30 @@ impl<'a> Parser<'a> {
                     end
                 };
                 if self.assignment(i + 2, signature_end).is_some() {
-                    self.emit(i, prefix, signature_end, "", out);
+                    out.push(self.symbol(
+                        (i, prefix, signature_end, end),
+                        self.text(i + 1).into(),
+                        exported,
+                    ));
                 }
                 Some(end)
             }
             "function" => {
                 let (end, next) = self.function_header(i, limit)?;
-                self.emit(i, prefix, end, "", out);
+                let name_at = i + 1 + usize::from(self.text(i + 1) == "*");
+                let name = if self.word(name_at) {
+                    self.text(name_at)
+                } else {
+                    "default"
+                };
+                let mut symbol = self.symbol((i, prefix, end, next), name.into(), exported);
+                if let Some(params_end) = self.parameters(i + 1, limit) {
+                    let open = self.mates[params_end - 1];
+                    if open < params_end {
+                        symbol.overload = Some(self.token_hash(open, params_end));
+                    }
+                }
+                out.push(symbol);
                 Some(next)
             }
             "const" if exported => {

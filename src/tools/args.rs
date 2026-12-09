@@ -9,6 +9,8 @@ pub struct WorkspaceSnapshotArgs {
     pub subpath: Option<String>,
     pub depth: Option<u8>,
     pub max_entries: Option<usize>,
+    /// Include a bounded read-only Git, manifest, and CI preflight summary.
+    pub include_preflight: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -57,6 +59,8 @@ pub struct PatchEdit {
     pub old_str: String,
     pub new_str: String,
     pub expect: Option<usize>,
+    /// SHA-256 of the original on-disk bytes, as an 8–64 digit hexadecimal prefix.
+    pub expected_sha256: Option<String>,
     /// Set to true to create a brand-new file (requires empty `old_str`, omitted `expect`, and a non-existent target path).
     #[serde(default)]
     pub create: bool,

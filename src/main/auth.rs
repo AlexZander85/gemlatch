@@ -18,6 +18,10 @@ use super::{AppResult, KEY_LENGTH};
 pub(super) struct SecretKey(pub(super) [u8; KEY_LENGTH]);
 
 impl SecretKey {
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("canonical base64 key")
+    }
+
     fn parse(text: &str) -> AppResult<Self> {
         let text = text.trim_end_matches(['\r', '\n']);
         let invalid = || {

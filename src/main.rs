@@ -6,8 +6,9 @@ use clap::Parser;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_delegate, run_delegate_batch, run_doctor, run_probe_cdp, run_task_cancel, run_task_status,
-    run_task_submit, run_workspace_get, run_workspace_set,
+    run_delegate, run_delegate_batch, run_delegate_worker, run_doctor, run_probe_cdp,
+    run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
+    run_workspace_set,
 };
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
@@ -18,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 mod auth;
 #[path = "main/cli.rs"]
 mod cli;
+#[path = "main/managed.rs"]
+mod managed;
 #[path = "main/server.rs"]
 mod server;
 #[cfg(test)]
@@ -54,14 +57,14 @@ async fn run(cli: Cli) -> AppResult<()> {
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?
         .to_path_buf();
-    let allowlist = match cli.allowlist {
+    let allowlist = std::fs::canonicalize(match cli.allowlist {
         Some(path) => path,
         None => exe_dir.join("allowlist.toml"),
-    };
-    let key_file = match cli.key_file {
+    })?;
+    let key_file = std::path::absolute(match cli.key_file {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
-    };
+    })?;
     let cli_read_roots = cli
         .read_roots
         .iter()
@@ -100,6 +103,21 @@ async fn run(cli: Cli) -> AppResult<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
     let key = load_key(&key_file, cli.rotate_key)?;
+    let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
+    let runtime = if enable_delegate {
+        let parent = allowlist.parent().expect("absolute allowlist path");
+        Some(Arc::new(gemlatch::runtime_state::RuntimeState::open(
+            parent,
+            address.port(),
+        )?))
+    } else {
+        None
+    };
+    let tools = if let Some(runtime) = &runtime {
+        tools.with_global_task_store(runtime.tasks_path())?
+    } else {
+        tools
+    };
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
@@ -115,8 +133,13 @@ async fn run(cli: Cli) -> AppResult<()> {
         protected_paths,
         cli_read_roots,
         allow_broad_read_root: cli.allow_broad_read_root,
+        no_redact: cli.no_redact,
+        redaction_key: Some(key.as_str().to_owned()),
+        runtime,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    manager.resume_managed_workspace().await?;
+    manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
     let router = app(server, manager, key, address.port(), shutdown.clone());
     if unrestricted_fs {
         eprintln!(
@@ -159,6 +182,21 @@ async fn run(cli: Cli) -> AppResult<()> {
 async fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Wait {
+            task_id,
+            port,
+            timeout,
+            format,
+        }) => {
+            let format = match format {
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Markdown => OutputFormat::Markdown,
+            };
+            std::process::exit(run_wait(port, &task_id, timeout, format).await);
+        }
+        Some(Commands::DelegateWorker { task_id }) => {
+            std::process::exit(run_delegate_worker(&task_id).await)
+        }
         Some(Commands::Delegate(args)) => {
             let args = *args;
             let format = match args.format {
@@ -192,6 +230,29 @@ async fn main() {
                 Vec::new()
             };
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
+            if args.isolate {
+                eprintln!(
+                    "gemlatch isolate: the checkout uses {}; it excludes uncommitted workspace changes.",
+                    args.base_ref.as_deref().unwrap_or("HEAD")
+                );
+            }
+            let managed = (args.isolate || args.detach).then(|| {
+                gemlatch::runtime_state::ManagedTaskRequest {
+                    isolate: args.isolate,
+                    base_ref: args.base_ref,
+                    export_patch_only: args.export_patch_only,
+                    share_cargo_target: args.share_cargo_target,
+                    timeout_sec: args
+                        .timeout_sec
+                        .saturating_add(if args.cross_review {
+                            args.review_timeout_sec
+                        } else {
+                            0
+                        })
+                        .saturating_add(60),
+                    worker_pid: (!args.detach).then(std::process::id),
+                }
+            });
             let code = run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
@@ -228,6 +289,11 @@ async fn main() {
                 persist_session: true,
                 batch_id: None,
                 batch_index: None,
+                managed,
+                detach: args.detach,
+                allowed_write_globs: args.allowed_write_globs,
+                forbidden_paths: args.forbidden_paths,
+                lease_owner: None,
             })
             .await;
             std::process::exit(code);

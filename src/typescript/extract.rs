@@ -1,3 +1,5 @@
+use crate::symbols::Symbol;
+
 use super::lexer::Kind;
 use super::parser::{Callable, Parser, TypeEnd};
 
@@ -110,7 +112,7 @@ impl<'a> Parser<'a> {
         prefix: usize,
         declaration: usize,
         limit: usize,
-        out: &mut Vec<String>,
+        out: &mut Vec<Symbol>,
     ) {
         let mut binding = declaration + 1;
         while binding < limit {
@@ -120,15 +122,24 @@ impl<'a> Parser<'a> {
                 && let Some(callable) = self.callable(eq + 1, end, 0)
             {
                 let suffix = Self::callable_suffix(&callable);
-                if binding == declaration + 1 {
-                    self.emit(declaration, prefix, callable.end, &suffix, out);
+                let mut symbol = if binding == declaration + 1 {
+                    self.symbol(
+                        (declaration, prefix, callable.end, end),
+                        self.text(binding).into(),
+                        true,
+                    )
                 } else {
-                    // Preserve export/declare/const for every declarator,
-                    // but omit preceding declarators and their bodies.
-                    let head = self.render(prefix, declaration + 1);
-                    let tail = self.render(binding, callable.end);
-                    self.emit_text(binding, format!("{head} {tail}{suffix}"), out);
-                }
+                    let mut symbol = self.symbol(
+                        (binding, binding, callable.end, end),
+                        self.text(binding).into(),
+                        true,
+                    );
+                    let prefix_text = self.render(prefix, declaration + 1);
+                    symbol.display = format!("{prefix_text} {}", symbol.display);
+                    symbol
+                };
+                symbol.display.push_str(&suffix);
+                out.push(symbol);
             }
             if self.text(end) != "," {
                 break;
@@ -304,7 +315,13 @@ impl<'a> Parser<'a> {
         limit
     }
 
-    pub(super) fn class_members(&self, mut i: usize, limit: usize, out: &mut Vec<String>) {
+    pub(super) fn class_members(
+        &self,
+        mut i: usize,
+        limit: usize,
+        (owner, exported): (&str, bool),
+        out: &mut Vec<Symbol>,
+    ) {
         while i < limit {
             if self.text(i) == ";" {
                 i += 1;
@@ -319,6 +336,10 @@ impl<'a> Parser<'a> {
                 i = self.member_end(i, limit).max(i + 1);
                 continue;
             };
+            let key = format!("{owner}.{}", self.render(name, after));
+            let exposed = exported
+                && self.text(name) != "#"
+                && !(prefix..name).any(|at| matches!(self.text(at), "private" | "protected"));
             if self.text(after) == "<" {
                 after = self.angle_end(after, limit).unwrap_or(after);
             }
@@ -329,7 +350,6 @@ impl<'a> Parser<'a> {
                 } else {
                     params
                 };
-                self.emit(name, prefix, end, "", out);
                 i = if self.text(end) == "{" {
                     self.after_group(end, limit)
                 } else if self.text(end) == ";" {
@@ -337,6 +357,9 @@ impl<'a> Parser<'a> {
                 } else {
                     end
                 };
+                let mut symbol = self.symbol((name, prefix, end, i), key, exposed);
+                symbol.overload = Some(self.token_hash(after, params));
+                out.push(symbol);
             } else {
                 let end = self.member_end(after, limit);
                 let expr_end = if self.text(end.saturating_sub(1)) == ";" {
@@ -347,13 +370,9 @@ impl<'a> Parser<'a> {
                 if let Some(eq) = self.assignment(after, expr_end)
                     && let Some(callable) = self.callable(eq + 1, expr_end, 0)
                 {
-                    self.emit(
-                        name,
-                        prefix,
-                        callable.end,
-                        &Self::callable_suffix(&callable),
-                        out,
-                    );
+                    let mut symbol = self.symbol((name, prefix, callable.end, end), key, exposed);
+                    symbol.display.push_str(&Self::callable_suffix(&callable));
+                    out.push(symbol);
                 }
                 i = end.max(i + 1);
             }
@@ -392,26 +411,44 @@ impl<'a> Parser<'a> {
         result
     }
 
-    pub(super) fn emit(
-        &self,
-        line_at: usize,
-        start: usize,
-        end: usize,
-        suffix: &str,
-        out: &mut Vec<String>,
-    ) {
-        self.emit_text(line_at, format!("{}{suffix}", self.render(start, end)), out);
+    pub(super) fn token_hash(&self, start: usize, end: usize) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut digest = Sha256::new();
+        for i in start..end.min(self.tokens.len()) {
+            let token = self.text(i);
+            digest.update((token.len() as u64).to_le_bytes());
+            digest.update(token.as_bytes());
+        }
+        digest.finalize().into()
     }
 
-    fn emit_text(&self, line_at: usize, text: String, out: &mut Vec<String>) {
-        let Some(token) = self.tokens.get(line_at) else {
-            return;
-        };
-        let clipped = if text.chars().count() > 500 {
-            text.chars().take(499).chain(std::iter::once('…')).collect()
-        } else {
-            text
-        };
-        out.push(format!("L{} {clipped}", token.line));
+    pub(super) fn symbol(
+        &self,
+        (line_at, start, signature_end, end): (usize, usize, usize, usize),
+        name: String,
+        public: bool,
+    ) -> Symbol {
+        let first = self.tokens[line_at].line;
+        let last = self.tokens[end.saturating_sub(1).min(self.tokens.len() - 1)];
+        let mut last_line = last.line;
+        for (offset, ch) in self.source[last.start..last.end].char_indices() {
+            if ch == '\n'
+                || matches!(ch, '\u{2028}' | '\u{2029}')
+                || (ch == '\r'
+                    && self.source.as_bytes().get(last.start + offset + 1) != Some(&b'\n'))
+            {
+                last_line += 1;
+            }
+        }
+        Symbol {
+            name,
+            public,
+            display: self.render(start, signature_end),
+            lines: (first, last_line.max(first)),
+            overload: None,
+            signature_hash: self.token_hash(start, signature_end),
+            full_hash: self.token_hash(start, end),
+        }
     }
 }

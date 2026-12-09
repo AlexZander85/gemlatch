@@ -136,6 +136,7 @@ enum MockMode {
     WrongModeChatNeon,
     DoctorLanguage(&'static str),
     LoginRedirect,
+    RateLimited,
     ApprovalCard,
     TimeoutGenerating,
     LostSendConfirmation,
@@ -205,6 +206,16 @@ async fn respond_to_task(
         };
         *nonce_replies.lock().unwrap() = Some(replies);
         return;
+    }
+    if claimed["isolation_branch"].is_string() && matches!(mode, MockMode::CrossReviewApprove) {
+        let patch = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "safe_patch", "arguments": { "edits": [{
+                "path": "src/lib.rs", "old_str": "-> u8 { 1 }", "new_str": "-> u8 { 2 }"
+            }] } }
+        });
+        let applied = mcp_post_resp(gw_port, key, &patch.to_string()).await;
+        assert!(applied.contains("[SNAPSHOT]"), "{applied}");
     }
     let done_body = json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -432,6 +443,7 @@ async fn spawn_mock_chrome(
                                         (json!("task"), json!(cur))
                                     }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
+                                    MockMode::RateLimited => (json!("task"), json!("Pro")),
                                     _ => (Value::Null, Value::Null),
                                 };
                                 let page_url = if login_redirect {
@@ -475,6 +487,10 @@ async fn spawn_mock_chrome(
                                 if let MockMode::DoctorLanguage(lang) = &mode {
                                     assert!(expr.contains("document.documentElement.lang"));
                                     probe["page_lang"] = json!(lang);
+                                }
+                                if matches!(mode, MockMode::RateLimited) {
+                                    probe["rate_limited"] = json!(true);
+                                    probe["retry_after_sec"] = json!(120);
                                 }
                                 if expr.contains("last_reply: lastText") {
                                     probe["last_reply"] = json!(reply_text);
@@ -535,6 +551,269 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
     })
     .await
     .unwrap()
+}
+
+fn git_in(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let result = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+fn isolated_repo(gateway: &GatewayGuard) -> PathBuf {
+    let root = gateway._dir.path().join("root");
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn base() -> u8 { 1 }\n").unwrap();
+    git_in(&root, &["init"]);
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-m", "test fixture"]);
+    fs::write(root.join("src/lib.rs"), "pub fn base() -> u8 { 99 }\n").unwrap();
+    fs::write(root.join("untracked.txt"), "local changes\n").unwrap();
+    root
+}
+
+fn cli_json(output: &std::process::Output, code: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn model_cooldown_survives_workspace_switch_and_preserves_candidate_fallback() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let port = gateway.port.to_string();
+    let (blocked_chrome, _) =
+        spawn_mock_chrome(gateway.port, gateway.key.clone(), MockMode::RateLimited).await;
+    let delegate = |chrome: u16, models: &str| {
+        [
+            "delegate",
+            "--port",
+            &port,
+            "--cdp-port",
+            &chrome.to_string(),
+            "--prompt",
+            "Model quota fixture",
+            "--web-model",
+            models,
+        ]
+        .map(str::to_owned)
+        .into()
+    };
+    let rate = cli_json(&run_cli(delegate(blocked_chrome, "Pro")).await, 15);
+    assert_eq!(rate["retry_after_sec"], 120);
+    assert_eq!(rate["status"], "rate_limited");
+    let other = gateway._dir.path().join("second");
+    fs::create_dir(&other).unwrap();
+    gemlatch::local_http::post_json::<Value>(
+        gateway.port,
+        "/local/workspace",
+        &json!({"root": other}),
+        Duration::from_secs(4),
+    )
+    .await
+    .unwrap();
+    let rejected = cli_json(&run_cli(delegate(free_port(), "Pro")).await, 15);
+    assert_eq!(rejected["reason"], "rate_limited");
+    assert!(rejected["retry_after_sec"].as_u64().unwrap() > 0);
+    let (available_chrome, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::NormalTaskHydrogen,
+    )
+    .await;
+    let fallback = cli_json(
+        &run_cli(delegate(available_chrome, "Pro,Hydrogen")).await,
+        0,
+    );
+    assert_eq!(fallback["web_model"], "Hydrogen");
+}
+
+#[tokio::test]
+async fn managed_detach_wait_commits_after_review_and_keeps_original_status() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let root = isolated_repo(&gateway);
+    let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
+    let head = git_in(&root, &["rev-parse", "HEAD"]);
+    let (chrome, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::CrossReviewApprove,
+    )
+    .await;
+    let port = gateway.port.to_string();
+    let dispatch = run_cli(
+        [
+            "delegate",
+            "--port",
+            &port,
+            "--cdp-port",
+            &chrome.to_string(),
+            "--prompt",
+            "Edit the isolated fixture",
+            "--isolate",
+            "--detach",
+            "--cross-review",
+            "--allow-write",
+            "src/**",
+        ]
+        .map(str::to_owned)
+        .into(),
+    )
+    .await;
+    let started = cli_json(&dispatch, 0);
+    let id = started["task_id"].as_str().unwrap();
+    assert!(started["worker_pid"].as_u64().unwrap() > 0);
+    let wait = run_cli(
+        ["wait", id, "--port", &port, "--timeout", "40"]
+            .map(str::to_owned)
+            .into(),
+    )
+    .await;
+    assert!(wait.stdout.len() <= 3072);
+    let report = cli_json(&wait, 0);
+    let commit = report["commit_sha"].as_str().unwrap();
+    assert_eq!(report["isolation_branch"], format!("gemlatch/{id}"));
+    assert_eq!(report["review"]["verdict"], "APPROVE");
+    assert_eq!(
+        git_in(&root, &["show", &format!("{commit}:src/lib.rs")]),
+        b"pub fn base() -> u8 { 2 }\n"
+    );
+    assert_eq!(git_in(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_in(&root, &["status", "--porcelain=v1", "-z"]), before);
+    assert!(!String::from_utf8_lossy(&git_in(&root, &["worktree", "list"])).contains(id));
+    let task = get_json::<Value>(
+        gateway.port,
+        &format!("/local/tasks/{id}"),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task["delegate_report"]["commit_sha"], commit);
+    assert_eq!(read_full_report(&report)["commit_sha"], commit);
+}
+
+#[tokio::test]
+async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let root = isolated_repo(&gateway);
+    let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
+    let (chrome, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::TimeoutGenerating,
+    )
+    .await;
+    let port = gateway.port.to_string();
+    let started = cli_json(
+        &run_cli(
+            [
+                "delegate",
+                "--port",
+                &port,
+                "--cdp-port",
+                &chrome.to_string(),
+                "--prompt",
+                "Wait for the orphan test",
+                "--isolate",
+                "--detach",
+            ]
+            .map(str::to_owned)
+            .into(),
+        )
+        .await,
+        0,
+    );
+    let id = started["task_id"].as_str().unwrap();
+    let pid = started["worker_pid"].as_u64().unwrap() as u32;
+    let lease_path = gateway
+        ._dir
+        .path()
+        .join(".runtime")
+        .join(&port)
+        .join("isolation_lease.json");
+    let preserved = cli_json(
+        &run_cli(
+            ["wait", id, "--port", &port, "--timeout", "1"]
+                .map(str::to_owned)
+                .into(),
+        )
+        .await,
+        5,
+    );
+    assert_eq!(preserved["exit_reason"], "wait_timeout");
+    let mut lease: gemlatch::runtime_state::Lease =
+        serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    assert_eq!(lease.worker_pid, Some(pid));
+    let isolation = lease.isolation.as_ref().unwrap();
+    assert!(isolation.worktree_path.is_dir());
+    fs::write(
+        isolation.worktree_path.join("src/lib.rs"),
+        "pub fn base() -> u8 { 7 }\n",
+    )
+    .unwrap();
+    let blocked = gemlatch::local_http::post_json::<Value>(
+        gateway.port,
+        "/local/workspace",
+        &json!({"root": root}),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap_err();
+    assert!(blocked.to_string().contains("workspace_conflict"));
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        assert!(!handle.is_null());
+        assert_ne!(TerminateProcess(handle, 1), 0);
+        CloseHandle(handle);
+    }
+    #[cfg(unix)]
+    unsafe {
+        assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
+    }
+    lease.expires_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+    gemlatch::runtime_state::write_json(&lease_path, &lease).unwrap();
+    let recovered = cli_json(
+        &run_cli(
+            ["wait", id, "--port", &port, "--timeout", "20"]
+                .map(str::to_owned)
+                .into(),
+        )
+        .await,
+        5,
+    );
+    assert_eq!(recovered["status"], "timed_out");
+    let patch = fs::read_to_string(recovered["patch_path"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("+pub fn base() -> u8 { 7 }"), "{patch}");
+    assert!(!isolation.worktree_path.exists());
+    assert!(!lease_path.exists());
+    assert_eq!(git_in(&root, &["status", "--porcelain=v1", "-z"]), before);
 }
 
 fn read_full_report(report: &Value) -> Value {
@@ -1279,6 +1558,8 @@ async fn task_subcommands_and_bounded_json_work() {
         web_reply_excerpt: Some("W".repeat(20_000)),
         action_required: None,
         review: None,
+        isolation: None,
+        retry_after_sec: None,
     };
     let encoded = serialize_bounded_json(&huge, 3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());

@@ -210,6 +210,18 @@ impl SandboxPath {
             .collect()
     }
 
+    /// The configured read root that contains `resolved`, if any.
+    pub fn read_root_for(&self, resolved: &Path) -> Option<&ReadRoot> {
+        let stripped = strip_verbatim_prefix(resolved);
+        self.read_roots
+            .iter()
+            .filter(|read_root| {
+                resolved.starts_with(&read_root.root)
+                    || stripped.starts_with(strip_verbatim_prefix(&read_root.root))
+            })
+            .max_by_key(|read_root| read_root.root.components().count())
+    }
+
     pub fn is_protected(&self, resolved: &Path) -> bool {
         if self.protected_paths.is_empty() {
             return false;
@@ -219,6 +231,9 @@ impl SandboxPath {
             .any(|protected| path_covers(protected, resolved))
     }
 
+    /// Workspace-relative path, `@alias/...` for files under an extra read
+    /// root (so the host user name in an absolute path is not exposed), or
+    /// the absolute path anywhere else.
     pub fn display_path(&self, resolved: &Path) -> String {
         let stripped_resolved = strip_verbatim_prefix(resolved);
         let stripped_root = strip_verbatim_prefix(&self.root);
@@ -234,6 +249,8 @@ impl SandboxPath {
             } else {
                 rel.to_string_lossy().replace('\\', "/")
             }
+        } else if let Some(read_root) = self.read_root_for(resolved) {
+            format_read_root_display(read_root, resolved)
         } else {
             stripped_resolved.display().to_string()
         }
@@ -261,6 +278,7 @@ impl SandboxPath {
         let canonical_root = fs::canonicalize(&self.root)?;
         let canonical_candidate = fs::canonicalize(&candidate)?;
         self.ensure_inside(&canonical_root, &canonical_candidate)?;
+        self.ensure_not_in_read_mount(&canonical_candidate)?;
         self.ensure_not_protected(&canonical_candidate)?;
         Ok(canonical_candidate)
     }
@@ -409,6 +427,7 @@ impl SandboxPath {
         if fs::symlink_metadata(&candidate).is_ok() {
             let canonical_candidate = fs::canonicalize(&candidate)?;
             self.ensure_inside(&canonical_root, &canonical_candidate)?;
+            self.ensure_not_in_read_mount(&canonical_candidate)?;
             self.ensure_not_protected(&canonical_candidate)?;
             return Ok(canonical_candidate);
         }
@@ -439,8 +458,20 @@ impl SandboxPath {
         for segment in missing_segments.iter().rev() {
             resolved.push(segment);
         }
+        self.ensure_not_in_read_mount(&resolved)?;
         self.ensure_not_protected(&resolved)?;
         Ok(resolved)
+    }
+
+    fn ensure_not_in_read_mount(&self, path: &Path) -> Result<(), SandboxError> {
+        if self.read_roots.iter().any(|mount| {
+            mount.root != self.root
+                && path_covers(&self.root, &mount.root)
+                && path_covers(&mount.root, path)
+        }) {
+            return Err(SandboxError::OutsideRoot(path.to_path_buf()));
+        }
+        Ok(())
     }
 
     fn candidate(&self, path: &Path) -> Result<PathBuf, SandboxError> {
@@ -583,8 +614,7 @@ pub fn is_sensitive_filename(path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
+    lower.starts_with(".env")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
         || lower.starts_with("id_ecdsa")
@@ -592,6 +622,8 @@ pub fn is_sensitive_filename(path: &Path) -> bool {
         || lower.ends_with(".pem")
         || lower.ends_with(".p12")
         || lower.ends_with(".key")
+        || lower == ".netrc"
+        || lower == ".git-credentials"
 }
 
 fn is_valid_alias(alias: &str) -> bool {

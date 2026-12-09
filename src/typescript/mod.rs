@@ -23,9 +23,17 @@ mod tests;
 use lexer::{LexState, Scanner};
 use parser::Parser;
 
+#[cfg(test)]
+fn outline(source: &str) -> Vec<String> {
+    symbols(source)
+        .into_iter()
+        .map(|symbol| symbol.outline(false))
+        .collect()
+}
+
 /// Extract concise top-level TS/TSX declarations in source order.
 #[must_use]
-pub fn outline(source: &str) -> Vec<String> {
+pub(crate) fn symbols(source: &str) -> Vec<crate::symbols::Symbol> {
     let mut scanner = Scanner { source, pos: 0 };
     let mut state = LexState::default();
     let mut tokens = Vec::new();

@@ -1,5 +1,14 @@
 # Changelog / 更新说明
 
+## 0.6.0
+
+- 默认开启文本脱敏，覆盖 MCP 响应、委派上下文、任务验收、工作区账本和委派报告。JSON 响应通过 `redacted_secrets` 返回计数。`batch_read` 支持在脱敏后按原行号续读。
+- `--read-root` 现支持 `workspace_snapshot`、`code_search`、`code_outline` 和 `batch_read`。`safe_patch` 支持静态与任务级写围栏和 `expected_sha256`，并拦截脱敏占位符写回。
+- `delegate --isolate` 使用仓库外的 Git worktree。成功时返回独立分支和提交，`--export-patch-only` 可导出补丁。失败或 worker 异常退出时，网关保留失败补丁并回收 checkout。
+- `delegate --detach` 派单后返回任务 ID 和 worker PID。`gemlatch wait` 通过回环接口等待并读取持久化报告。模型冷却随网关保留，限流返回退出码 `15` 和 `retry_after_sec`。
+- Rust 与 TypeScript 大纲新增声明起止行，`git_diff` 新增带预算的符号和公共 API 变更摘要。`workspace_snapshot(include_preflight=true)` 新增 Git、项目清单和 CI 预检。
+- `read_image` 继续通过 `--enable-read-image` 选配。Gemini Web 的本机图片输入使用 `delegate --attach`。锁文件没有新增 crate。
+
 ## 0.5.2 (2026-12-09)
 
 ### ✨ 本机图片与文档多模态支持、三态只读白名单与 Gemini Web 线上稳定性关键修复

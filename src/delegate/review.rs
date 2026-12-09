@@ -254,6 +254,14 @@ pub(super) async fn run_cross_review(
         persist_session: false,
         batch_id: primary_opts.batch_id.clone(),
         batch_index: primary_opts.batch_index,
+        allowed_write_globs: Vec::new(),
+        forbidden_paths: Vec::new(),
+        managed: None,
+        detach: false,
+        lease_owner: primary_opts
+            .managed
+            .as_ref()
+            .map(|_| primary_report.task_id.clone()),
     };
 
     match Box::pin(execute_delegate_internal(review_opts)).await {

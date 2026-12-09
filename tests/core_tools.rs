@@ -100,6 +100,7 @@ fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
         old_str: old_str.into(),
         new_str: new_str.into(),
         expect: None,
+        expected_sha256: None,
         create: false,
     }
 }
@@ -110,6 +111,7 @@ fn create_patch(path: &str, new_str: &str) -> PatchEdit {
         old_str: String::new(),
         new_str: new_str.into(),
         expect: None,
+        expected_sha256: None,
         create: true,
     }
 }
@@ -240,7 +242,7 @@ fn outline_extracts_ast_signatures_lines_nested_items_but_not_bodies() {
         max_files: None,
     });
     for expected in [
-        "src/good.rs: L1 pub mod nested",
+        "src/good.rs: L1-L6 pub mod nested",
         "L2 pub struct App",
         "L3 pub enum State",
         "L4 pub trait Run",
@@ -371,10 +373,8 @@ fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_96kib() {
             end_line: Some(3),
         }],
     });
-    assert_eq!(
-        result,
-        "=== 资料.txt [Lines 2-3 / 4] ===\nL2: second\nL3: third\n"
-    );
+    assert!(result.starts_with("=== 资料.txt [Lines 2-3 / 4, sha256:"));
+    assert!(result.ends_with("] ===\nL2: second\nL3: third\n"));
     fs::write(temp.path().join("large.txt"), "中文".repeat(20_000)).unwrap();
     let result = tools.batch_read(BatchReadArgs {
         items: vec![ReadItem {
@@ -1169,6 +1169,7 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
                     old_str: "non-empty".into(),
                     new_str: "hi\n".into(),
                     expect: None,
+                    expected_sha256: None,
                     create: true,
                 }],
                 verify: None,
@@ -1187,6 +1188,7 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
                     old_str: String::new(),
                     new_str: "hi\n".into(),
                     expect: Some(1),
+                    expected_sha256: None,
                     create: true,
                 }],
                 verify: None,

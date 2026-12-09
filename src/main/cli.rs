@@ -52,6 +52,9 @@ pub(super) struct Cli {
     /// Allow broad `extra_read_roots` (filesystem/drive/UNC roots or `$HOME`). Off by default.
     #[arg(long)]
     pub(super) allow_broad_read_root: bool,
+    /// Disable pattern-based text redaction for this gateway invocation.
+    #[arg(long)]
+    pub(super) no_redact: bool,
     #[arg(long)]
     pub(super) rotate_key: bool,
 }
@@ -85,6 +88,21 @@ pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRo
 pub(super) enum Commands {
     /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
     Delegate(Box<DelegateArgs>),
+    /// Wait for a delegated task and print its compact report.
+    Wait {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        timeout: u64,
+        #[arg(long, value_enum, default_value_t = CliFormat::Json)]
+        format: CliFormat,
+    },
+    #[command(hide = true)]
+    DelegateWorker {
+        #[arg(long)]
+        task_id: String,
+    },
     /// Execute a sequential batch queue of delegated tasks from a JSON manifest.
     DelegateBatch(DelegateBatchArgs),
     /// Manage delegated tasks or probe Chrome CDP connectivity.
@@ -220,6 +238,28 @@ pub(super) struct DelegateArgs {
     /// Allow attaching files outside workspace/read-roots or sensitive filenames (protected control files remain blocked).
     #[arg(long)]
     pub(super) attach_any: bool,
+    /// Create a clean, repository-external worktree from HEAD (or --base-ref).
+    /// Local uncommitted changes are absent from this checkout.
+    #[arg(long)]
+    pub(super) isolate: bool,
+    /// Commit or reference from which to create the isolated worktree.
+    #[arg(long, requires = "isolate")]
+    pub(super) base_ref: Option<String>,
+    /// Export the isolated changes as a patch instead of committing them.
+    #[arg(long, requires = "isolate")]
+    pub(super) export_patch_only: bool,
+    /// Let isolated verification commands share the original Cargo target directory.
+    #[arg(long, requires = "isolate")]
+    pub(super) share_cargo_target: bool,
+    /// Run the complete delegation in a background worker and return its ID.
+    #[arg(long)]
+    pub(super) detach: bool,
+    /// Repeatable allowed workspace-relative safe_patch glob for this task.
+    #[arg(long = "allow-write")]
+    pub(super) allowed_write_globs: Vec<String>,
+    /// Repeatable forbidden workspace-relative safe_patch glob for this task.
+    #[arg(long = "forbid-write")]
+    pub(super) forbidden_paths: Vec<String>,
     /// Optional review feedback for --continue rework rounds.
     #[arg(long)]
     pub(super) review_feedback: Option<String>,

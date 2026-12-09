@@ -12,7 +12,9 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{CaptureMode, run_with_capture};
+use crate::redact::{RedactionConfig, Redactor};
 use crate::sandbox::{ReadRootSpec, SandboxError, SandboxPath, strip_verbatim_prefix};
+use crate::write_fence::WriteFence;
 
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 18_000;
 const HEAD_BYTES: usize = 4096;
@@ -59,6 +61,15 @@ struct AllowlistConfig {
     /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
     #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
     extra_read_roots: Vec<ReadRootSpec>,
+    /// Secret redaction of tool output and local ledgers. On by default.
+    #[serde(default)]
+    redaction: RedactionConfig,
+    /// Code-level write fence for `safe_patch`. Both empty (the default) keeps
+    /// the v0.5.x behaviour where every workspace path is writable.
+    #[serde(default)]
+    allowed_write_globs: Vec<String>,
+    #[serde(default)]
+    forbidden_paths: Vec<String>,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -145,6 +156,10 @@ pub struct AllowlistExecutor {
     allow_unrestricted_fs: bool,
     allow_read_image: bool,
     extra_read_roots: Vec<ReadRootSpec>,
+    redaction: RedactionConfig,
+    redactor: std::sync::Arc<Redactor>,
+    write_fence: WriteFence,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +175,7 @@ pub struct ExecResult {
     pub status: ExecStatus,
     pub exit_code: Option<i32>,
     pub output: String,
+    pub redacted: usize,
     pub elapsed_ms: u128,
 }
 
@@ -222,6 +238,12 @@ impl AllowlistExecutor {
                 "positive limits and at least one preset are required".into(),
             ));
         }
+        // Invalid fence patterns and redaction rules are startup errors.
+        let write_fence = WriteFence::new(config.allowed_write_globs, config.forbidden_paths)
+            .map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
+        let redactor = Redactor::new(&config.redaction, Some(root.as_ref()))
+            .map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
+        let redaction = config.redaction;
         let mut presets = BTreeMap::new();
         for (name, config) in config.presets {
             validate_program(&config.program)?;
@@ -265,11 +287,33 @@ impl AllowlistExecutor {
             allow_unrestricted_fs: config.allow_unrestricted_fs,
             allow_read_image: config.allow_read_image,
             extra_read_roots: config.extra_read_roots,
+            redaction,
+            redactor: std::sync::Arc::new(redactor),
+            write_fence,
+            cargo_target_dir: None,
         })
     }
 
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
+    }
+
+    /// Redaction settings from `[redaction]` in allowlist.toml.
+    pub fn redaction_config(&self) -> &RedactionConfig {
+        &self.redaction
+    }
+
+    pub(crate) fn set_redactor(&mut self, redactor: std::sync::Arc<Redactor>) {
+        self.redactor = redactor;
+    }
+
+    pub(crate) fn set_cargo_target_dir(&mut self, directory: Option<PathBuf>) {
+        self.cargo_target_dir = directory;
+    }
+
+    /// Static `safe_patch` write fence from allowlist.toml.
+    pub fn write_fence(&self) -> WriteFence {
+        self.write_fence.clone()
     }
 
     /// Whether unrestricted shell execution was explicitly allowed by the
@@ -373,6 +417,7 @@ impl AllowlistExecutor {
                 status: ExecStatus::Cancelled,
                 exit_code: None,
                 output: String::new(),
+                redacted: 0,
                 elapsed_ms: 0,
             });
         }
@@ -384,14 +429,20 @@ impl AllowlistExecutor {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("CARGO_TERM_COLOR", "never");
-        let proc_res = run_with_capture(
+        if let Some(target) = &self.cargo_target_dir {
+            command.env("CARGO_TARGET_DIR", strip_verbatim_prefix(target));
+        }
+        let mut proc_res = run_with_capture(
             command,
             timeout_ms,
-            64 * 1024,
+            1024 * 1024,
             CaptureMode::HeadTail,
             cancel_token,
         )
         .await?;
+        let redacted = self
+            .redactor
+            .filter_process(crate::redact::TextKind::Output, &mut proc_res);
         let status = if proc_res.cancelled {
             ExecStatus::Cancelled
         } else if proc_res.timed_out {
@@ -413,6 +464,7 @@ impl AllowlistExecutor {
             status,
             exit_code: proc_res.exit_code,
             output: capture.render(),
+            redacted,
             elapsed_ms: u128::from(proc_res.duration_ms),
         })
     }

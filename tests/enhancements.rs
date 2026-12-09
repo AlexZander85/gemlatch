@@ -68,6 +68,267 @@ fn continuation(text: &str) -> serde_json::Value {
     .unwrap()
 }
 
+#[tokio::test]
+async fn external_reads_redact_before_slicing_and_patch_checks_original_hash() {
+    let config = include_str!("../allowlist.toml").replace(
+        "allowed_write_globs = []",
+        "allowed_write_globs = [\"src/**\"]",
+    );
+    let (workspace, _) = Workspace::new(Some(&config));
+    let root = &workspace.root;
+    let external = workspace._temp.path().join("dist").join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join(".envrc"), "export TOKEN=short-secret\n").unwrap();
+    let pem = concat!(
+        "start\n-----BEGIN PRIVATE KEY-----\n",
+        "private-key-fixture-line-that-should-never-leave-the-file"
+    );
+    fs::write(external.join("memory.txt"), pem).unwrap();
+    let tools = AgentTools::new_with_read_options(
+        root,
+        &workspace.config,
+        false,
+        vec![],
+        vec![gemlatch::sandbox::ReadRootSpec {
+            alias: Some("fixtures".into()),
+            path: external,
+        }],
+        false,
+    )
+    .unwrap()
+    .with_delegate(true)
+    .unwrap();
+    let output = tools.batch_read(BatchReadArgs {
+        items: vec![item("@fixtures/memory.txt", Some(3))],
+    });
+    assert!(output.contains("[Lines 3-3 / 3, sha256:"), "{output}");
+    assert!(output.contains("L3: [REDACTED:PRIVATE_KEY]\n"), "{output}");
+    assert!(!output.contains("private-key-fixture"));
+    assert!(
+        tools
+            .batch_read(BatchReadArgs {
+                items: vec![item("@fixtures/.envrc", None)]
+            })
+            .contains("sensitive file")
+    );
+    let searched = tools.code_search(CodeSearchArgs {
+        pattern: "start".into(),
+        subpath: Some("@fixtures".into()),
+        glob: None,
+        context: Some(3),
+        max_hits: None,
+    });
+    assert!(searched.contains("@fixtures/memory.txt:1: start"));
+    assert!(!searched.contains("private-key-fixture"));
+    let tree = tools
+        .workspace_snapshot(WorkspaceSnapshotArgs {
+            subpath: Some("@fixtures".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(tree.contains("@fixtures"));
+    assert!(!tree.contains("[git status"));
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let path = root.join("src/main.rs");
+    fs::write(&path, b"first\r\nsecond\r\n").unwrap();
+    let output = tools.batch_read(BatchReadArgs {
+        items: vec![item("src/main.rs", None)],
+    });
+    let sha = output.split_once("sha256:").unwrap().1[..16].to_owned();
+    let edit = |path: &str, old: &str, new: &str| PatchEdit {
+        path: path.into(),
+        old_str: old.into(),
+        new_str: new.into(),
+        expect: None,
+        create: false,
+        expected_sha256: Some(sha.clone()),
+    };
+    let edits = || {
+        vec![
+            edit("src/main.rs", "first", "one"),
+            edit("src/main.rs", "second", "two"),
+        ]
+    };
+    let patch = |edits| SafePatchArgs {
+        edits,
+        verify: None,
+    };
+    let conflict = tools
+        .safe_patch(
+            patch(vec![edit("src/main.rs", "first", "[REDACTED:AUTH]")]),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(conflict.contains("redaction placeholders"));
+    assert!(!root.join(".mcp-trash").is_dir());
+
+    let bus = tools.task_bus().unwrap();
+    let task = bus
+        .submit_task(
+            serde_json::from_value(serde_json::json!({
+                "prompt": "Scoped patch", "allowed_write_globs": ["src/other/**"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let fenced = tools
+        .safe_patch(patch(edits()), CancellationToken::new())
+        .await;
+    assert!(
+        fenced.contains("outside the allowed write scope"),
+        "{fenced}"
+    );
+    bus.cancel_task(&task.task_id).unwrap();
+    let result = tools
+        .safe_patch(patch(edits()), CancellationToken::new())
+        .await;
+    assert!(result.contains("[SNAPSHOT]"), "{result}");
+    assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo\r\n");
+    let stale = tools
+        .safe_patch(
+            patch(vec![edit("src/main.rs", "one", "changed")]),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(stale.contains("[CONFLICT]"), "{stale}");
+    assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo\r\n");
+}
+
+#[tokio::test]
+async fn redaction_keeps_tool_json_and_gateway_key_out_of_audit_and_tasks() {
+    let (workspace, tools) = Workspace::new(None);
+    let fixture = "z".repeat(43);
+    let tools = tools
+        .with_delegate(true)
+        .unwrap()
+        .with_shell_exec(true)
+        .with_redaction(false, Some(&fixture))
+        .unwrap();
+    let mock_token = format!("ghp_{}", "z".repeat(36));
+    let cmd = if cfg!(windows) {
+        format!("Write-Output '{fixture} {mock_token}'")
+    } else {
+        format!("printf '%s\\n' '{fixture} {mock_token}'")
+    };
+    let output = tools
+        .shell_exec(
+            ShellExecArgs {
+                command: cmd,
+                subpath: None,
+                shell: None,
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(
+        parsed["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED:LITERAL]")
+    );
+    assert_eq!(parsed["redacted_secrets"], 4);
+    assert!(!output.contains(&fixture));
+    assert!(!output.contains(&mock_token));
+    let task = tools
+        .task_bus()
+        .unwrap()
+        .submit_task(
+            serde_json::from_value(serde_json::json!({
+                "prompt": format!("Inspect \"{fixture}\"\n{mock_token}"),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let pending = tools.get_pending_task(GetPendingTaskArgs {
+        task_id: Some(task.task_id),
+    });
+    let parsed: serde_json::Value = serde_json::from_str(&pending).unwrap();
+    assert_eq!(parsed["has_task"], true);
+    assert!(parsed["redacted_secrets"].as_u64().unwrap() >= 2);
+    for file in ["state.json", "tasks.json"] {
+        let stored = fs::read_to_string(workspace.root.join(".mcp-trash").join(file)).unwrap();
+        assert!(!stored.contains(&fixture) && !stored.contains(&mock_token));
+    }
+}
+
+#[tokio::test]
+async fn git_symbols_compare_bodies_and_signatures_and_preflight_is_fail_soft() {
+    let (workspace, tools) = Workspace::new(None);
+    git(&workspace.root, &["init"]);
+    let original = "pub fn api(v: u8) -> u8 {\n    v\n}\nfn body() -> u8 { 1 }\n";
+    fs::write(workspace.root.join("lib.rs"), original).unwrap();
+    fs::write(
+        workspace.root.join("view.ts"),
+        "export class View {\n  load(v: number): number {\n    return v;\n  }\n}\n",
+    )
+    .unwrap();
+    workspace.git(&["add", "."]);
+    workspace.git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "fixture",
+    ]);
+    fs::write(
+        workspace.root.join("lib.rs"),
+        original.replace("u8", "u16").replace("{ 1 }", "{ 2 }"),
+    )
+    .unwrap();
+    fs::write(
+        workspace.root.join("view.ts"),
+        "export class View {\n  load(v: number): number {\n    return v + 1;\n  }\n}\n",
+    )
+    .unwrap();
+    let output = tools
+        .git_diff(GitDiffArgs::default(), CancellationToken::new())
+        .await;
+    for text in [
+        "[SYMBOL SUMMARY]",
+        "lib.rs ! api:",
+        "lib.rs ~ body:",
+        "view.ts ~ View.load:",
+    ] {
+        assert!(output.contains(text), "{text}: {output}");
+    }
+    let outline = tools.code_outline(CodeOutlineArgs::default());
+    assert!(outline.contains("L1-L3 pub fn api"), "{outline}");
+    assert!(outline.contains("L2-L4 load(v: number)"), "{outline}");
+    fs::write(workspace.root.join("Cargo.toml"), "[unterminated").unwrap();
+    fs::write(workspace.root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
+    fs::write(workspace.root.join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(workspace.root.join("yarn.lock"), "").unwrap();
+    fs::create_dir_all(workspace.root.join(".github/workflows")).unwrap();
+    fs::write(
+        workspace.root.join(".github/workflows/ci.yml"),
+        "on:\n  push:\n    branches: [main]\n  pull_request:\njobs: {}\n",
+    )
+    .unwrap();
+    let snapshot = tools
+        .workspace_snapshot(WorkspaceSnapshotArgs {
+            include_preflight: Some(true),
+            ..Default::default()
+        })
+        .await;
+    for text in [
+        "[PREFLIGHT]",
+        "[preflight warning] Rust",
+        "multiple lockfiles",
+        "ci.yml on=[push, pull_request]",
+        "modified=2",
+        "[WORKSPACE TREE]",
+    ] {
+        assert!(snapshot.contains(text), "{text}: {snapshot}");
+    }
+}
+
 #[test]
 fn default_96kib_batch_limit_has_precise_all_file_continuations() {
     let (workspace, tools) = Workspace::new(None);
@@ -276,7 +537,7 @@ fn outline_integrates_ts_tsx_rust_with_precise_lines_and_skips_generated() {
         "L2 export interface Props",
         "L3 export type ID",
         "L4 export enum Mode",
-        "L5 export class Model",
+        "L5-L7 export class Model",
         "L6 run",
         "L8 export function load",
         "L3 export const View",
@@ -456,6 +717,7 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
             subpath: Some(temp.path().display().to_string()),
             depth: Some(2),
             max_entries: Some(100),
+            include_preflight: None,
         })
         .await;
     assert!(snap_out.contains("external/"), "{snap_out}");
@@ -479,6 +741,7 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
                     old_str: "allow_shell_exec = false".into(),
                     new_str: "allow_shell_exec = true".into(),
                     expect: Some(1),
+                    expected_sha256: None,
                     create: false,
                 }],
                 verify: None,
@@ -497,6 +760,7 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
                     old_str: "    1".into(),
                     new_str: "    42".into(),
                     expect: Some(1),
+                    expected_sha256: None,
                     create: false,
                 }],
                 verify: None,

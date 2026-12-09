@@ -272,3 +272,15 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
 3. **按需使用 Gemini 原生“本对话始终允许”选项**：在可信仓库中，若 Gemini 网页端官方弹窗提供了类似“本对话始终允许”的原生勾选/选项，可由用户本人按需手动开启。
 
 > **重要澄清**：`--unrestricted-fs`（自由模式）**仅放开跨目录/跨盘路径边界**，**不会**关闭或减少 Gemini 网页端的 Allow / Deny 确认卡片。
+## 隔离派单与后台等待
+
+```powershell
+gemlatch delegate --isolate --detach --task-file task.md --allow-write "src/**" --forbid-write "Cargo.toml"
+gemlatch wait <task_id> --timeout 600 --format json
+```
+
+隔离 checkout 在系统缓存目录中从 `HEAD` 或 `--base-ref` 建立。原工作区的未提交改动不会进入 checkout。网关同一时刻持有一个租约，隔离期间外部工作区切换返回 `409 workspace_conflict`。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。
+
+成功改动提交到 `gemlatch/<task_id>`，报告包含 `commit_sha`、`diff_stat` 和 `merge_command`。可用 `--export-patch-only` 导出文本补丁，含脱敏标记的补丁仅供检查。失败改动保存在网关的 `.runtime/<port>/reports/<task_id>.failed.patch`，避免在原仓库生成未跟踪文件。完整报告和冷却状态同样位于网关的 `.runtime/<port>/`。
+
+`--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。

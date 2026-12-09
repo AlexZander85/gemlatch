@@ -135,6 +135,9 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         protected_paths: protected,
         cli_read_roots: Vec::new(),
         allow_broad_read_root: false,
+        no_redact: false,
+        redaction_key: None,
+        runtime: None,
     });
     let server = McpServer::from_shared(shared, guard, ToolOptions::default());
 
@@ -330,6 +333,9 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         protected_paths: protected,
         cli_read_roots,
         allow_broad_read_root: false,
+        no_redact: false,
+        redaction_key: None,
+        runtime: None,
     };
 
     manager.switch_root(&root2).await.unwrap();

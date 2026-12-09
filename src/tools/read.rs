@@ -1,14 +1,11 @@
 use std::fs::File;
-use std::io::{self, Read};
-use std::path::Path;
+use std::io::{self, Cursor, Read};
 use std::sync::LazyLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::overrides::OverrideBuilder;
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use quote::{ToTokens, quote};
 use regex::Regex;
 use rmcp::model::ContentBlock;
 use tokio_util::sync::CancellationToken;
@@ -16,37 +13,39 @@ use tokio_util::sync::CancellationToken;
 use super::args::{
     BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs, WorkspaceSnapshotArgs,
 };
-use super::helpers::{
-    clip_chars, poisoned, problem, read_text, reject_external_reserved, reject_reserved_with_mode,
-    walk,
-};
-use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult};
+use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk};
+use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
-use crate::sandbox::is_sensitive_filename;
+use crate::redact::{TextKind, text_kind_for_path};
 
 const DEFAULT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 impl AgentTools {
     pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {
-        self.bounded_read(
+        self.bounded_text(
             self.workspace_snapshot_inner(args, &CancellationToken::new())
                 .await,
         )
+        .text
     }
 
     pub(super) async fn workspace_snapshot_inner(
         &self,
         args: WorkspaceSnapshotArgs,
         cancel: &CancellationToken,
-    ) -> ToolResult<String> {
+    ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+        let resolved = self.resolve_read_path(args.subpath.as_deref().unwrap_or("."))?;
+        let path = resolved.path.as_path();
         let depth = usize::from(args.depth.unwrap_or(3));
         let max_entries = args.max_entries.unwrap_or(500);
-        let mut builder = walk(&path, &self.sandbox);
+        let mut builder = walk(path, &self.sandbox);
         builder.max_depth(Some(depth));
-        let mut tree = format!("[WORKSPACE TREE] {}\n", self.relative(&path));
+        let mut tree = format!("[WORKSPACE TREE] {}\n", resolved.display_path);
+        if let Some(branch) = &self.isolation_branch {
+            tree.push_str(&format!("[ISOLATED WORKSPACE] {branch}\n"));
+        }
         let mut count = 0;
         let mut folded = false;
         for entry in builder.build() {
@@ -90,10 +89,11 @@ impl AgentTools {
         if folded {
             tree.push_str("[entries folded; narrow subpath or increase depth/max_entries]\n");
         }
+        let (tree, mut hits) = self.redactor.redact_counted(TextKind::Source, &tree);
         let tree = truncate_utf8(&tree, 20 * 1024, "\n[tree folded; narrow subpath]");
         let git_target = if self.sandbox.is_unrestricted() {
             if path.is_dir() {
-                path.as_path()
+                path
             } else {
                 path.parent().unwrap_or(self.sandbox.root())
             }
@@ -103,9 +103,12 @@ impl AgentTools {
         let mut git = String::new();
         // A workspace can be a subdirectory of a repository. The pathspec
         // below always limits status/diff to this workspace, not its siblings.
-        if git_target
-            .ancestors()
-            .any(|path| path.join(".git").exists())
+        // An extra read-only directory is not the workspace repository, so the
+        // workspace's own status/diff is never attached to it.
+        if !resolved.in_extra_read_root
+            && git_target
+                .ancestors()
+                .any(|path| path.join(".git").exists())
         {
             for (label, args) in [
                 ("git status --short", vec!["status", "--short", "--", "."]),
@@ -154,6 +157,8 @@ impl AgentTools {
                     }
                     Err(error) => format!("[git unavailable] {error}"),
                 };
+                let (output, count) = self.redactor.redact_counted(TextKind::Output, &output);
+                hits += count;
                 git.push_str(&truncate_utf8(&output, 4800, "\n[git output truncated]"));
                 git.push('\n');
             }
@@ -163,13 +168,27 @@ impl AgentTools {
         let read_roots_section = if aliases.is_empty() {
             String::new()
         } else {
-            format!(
-                "\n[EXTRA READ ROOTS (read_image only)]\n{}\n",
-                aliases.join("\n")
-            )
+            format!("\n[EXTRA READ ROOTS (read-only)]\n{}\n", aliases.join("\n"))
         };
         // Explicitly reserve the tail for the ledger, even on a huge tree/diff.
-        Ok(format!("{tree}{git}{read_roots_section}\n{summary}"))
+        let preflight = if args.include_preflight.unwrap_or(false) {
+            crate::preflight::summarize(
+                path,
+                !resolved.in_extra_read_root,
+                &self.sandbox,
+                &self.redactor,
+                cancel,
+            )
+            .await
+        } else {
+            String::new()
+        };
+        let text = format!("{preflight}{tree}{git}{read_roots_section}\n{summary}");
+        let (text, redacted) = self.redactor.redact_counted(TextKind::Output, &text);
+        Ok(ToolText {
+            text,
+            redacted: redacted + hits,
+        })
     }
 
     pub(super) fn read_image_inner(
@@ -186,24 +205,7 @@ impl AgentTools {
                 "max_bytes must be between 1 and {MAX_IMAGE_BYTES} (8 MiB)"
             )));
         }
-        let resolved = self.sandbox.resolve_existing_readable(&args.path)?;
-        let unrestricted = self.sandbox.is_unrestricted();
-        if resolved.in_extra_read_root {
-            if let Some((_, rel)) = resolved.display_path.split_once('/') {
-                reject_reserved_with_mode(Path::new(rel), unrestricted)?;
-            }
-        } else if let Ok(rel) = resolved.path.strip_prefix(self.sandbox.root()) {
-            reject_reserved_with_mode(rel, unrestricted)?;
-        } else {
-            reject_external_reserved(&resolved.path)?;
-        }
-
-        if is_sensitive_filename(Path::new(&args.path)) || is_sensitive_filename(&resolved.path) {
-            return Err(problem(format!(
-                "refusing to read sensitive file: {}",
-                resolved.display_path
-            )));
-        }
+        let resolved = self.resolve_read_path(&args.path)?;
 
         let file = File::open(&resolved.path)?;
         if !file.metadata()?.is_file() {
@@ -237,25 +239,34 @@ impl AgentTools {
         );
         let b64 = STANDARD.encode(&bytes);
         Ok(vec![
-            ContentBlock::text(metadata),
+            ContentBlock::text(self.redactor.redact(TextKind::Source, &metadata)),
             ContentBlock::image(b64, mime_type),
         ])
     }
 
     pub fn code_outline(&self, args: CodeOutlineArgs) -> String {
-        self.bounded_read(self.code_outline_inner(args, &CancellationToken::new()))
+        self.bounded_text(self.code_outline_inner(args, &CancellationToken::new()))
+            .text
     }
 
     pub(super) fn code_outline_inner(
         &self,
         args: CodeOutlineArgs,
         cancel: &CancellationToken,
-    ) -> ToolResult<String> {
-        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+    ) -> ToolResult<ToolText> {
+        let resolved = self.resolve_read_path(args.subpath.as_deref().unwrap_or("."))?;
+        let path = resolved.path.as_path();
+        let fallback = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let owning_root = self.owning_root(&resolved, fallback);
         let max_files = args.max_files.unwrap_or(40);
         let mut output = String::new();
         let mut count = 0;
-        for entry in walk(&path, &self.sandbox).build() {
+        let mut redacted = 0usize;
+        for entry in walk(path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
@@ -266,6 +277,8 @@ impl AgentTools {
                     continue;
                 }
             };
+            // `dist` is skipped relative to the root that owns the file, so a
+            // read root whose own ancestors contain `dist` is not hidden.
             if !entry.file_type().is_some_and(|kind| kind.is_file())
                 || entry
                     .path()
@@ -274,7 +287,7 @@ impl AgentTools {
                 || entry.path().to_string_lossy().ends_with(".d.ts")
                 || entry
                     .path()
-                    .strip_prefix(self.sandbox.root())
+                    .strip_prefix(owning_root)
                     .unwrap_or(entry.path())
                     .components()
                     .any(|part| {
@@ -289,9 +302,12 @@ impl AgentTools {
                 output.push_str("[files folded; narrow subpath or increase max_files]\n");
                 break;
             }
-            let safe_path = self.sandbox.resolve_existing(entry.path())?;
-            let relative = self.relative(&safe_path);
-            let source = match read_text(&safe_path) {
+            let safe_path = self.sandbox.resolve_existing_readable(entry.path())?;
+            if self.redactor.is_sensitive_file(&safe_path.path) {
+                continue;
+            }
+            let relative = safe_path.display_path.clone();
+            let source = match read_text(&safe_path.path) {
                 Ok(text) => text,
                 Err(error) => {
                     output.push_str(&format!("{relative}: [read warning] {error}\n"));
@@ -299,9 +315,13 @@ impl AgentTools {
                 }
             };
             let mut signatures = Vec::new();
-            if safe_path.extension().is_some_and(|ext| ext == "rs") {
+            if safe_path.path.extension().is_some_and(|ext| ext == "rs") {
                 match syn::parse_file(&source) {
-                    Ok(ast) => outline_items(&ast.items, &mut signatures),
+                    Ok(ast) => signatures.extend(
+                        crate::symbols::rust_symbols(&ast.items)
+                            .into_iter()
+                            .map(|item| item.outline(true)),
+                    ),
                     Err(error) => {
                         signatures.push(format!(
                             "[syntax-fallback] {}",
@@ -311,27 +331,41 @@ impl AgentTools {
                     }
                 }
             } else {
-                signatures = crate::typescript::outline(&source);
+                signatures = crate::typescript::symbols(&source)
+                    .into_iter()
+                    .map(|item| item.outline(true))
+                    .collect();
             }
-            output.push_str(&format!("{relative}: {}\n", signatures.join(" | ")));
+            let (line, hits) = self.redactor.redact_counted(
+                TextKind::Source,
+                &format!("{relative}: {}\n", signatures.join(" | ")),
+            );
+            redacted += hits;
+            output.push_str(&line);
             count += 1;
         }
         if count == 0 && output.is_empty() {
             output.push_str("(no Rust/TypeScript/TSX files)\n");
         }
-        Ok(output)
+        let (text, additional) = self.redactor.redact_counted(TextKind::Source, &output);
+        Ok(ToolText {
+            text,
+            redacted: redacted + additional,
+        })
     }
 
     pub fn code_search(&self, args: CodeSearchArgs) -> String {
-        self.bounded_read(self.code_search_inner(args, &CancellationToken::new()))
+        self.bounded_text(self.code_search_inner(args, &CancellationToken::new()))
+            .text
     }
 
     pub(super) fn code_search_inner(
         &self,
         args: CodeSearchArgs,
         cancel: &CancellationToken,
-    ) -> ToolResult<String> {
-        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+    ) -> ToolResult<ToolText> {
+        let resolved = self.resolve_read_path(args.subpath.as_deref().unwrap_or("."))?;
+        let path = resolved.path.as_path();
         let matcher = RegexMatcher::new(&args.pattern)?;
         let context = usize::from(args.context.unwrap_or(2));
         let max_hits = args.max_hits.unwrap_or(60);
@@ -339,16 +373,15 @@ impl AgentTools {
             if glob.starts_with('!') || glob.is_empty() {
                 return Err(problem("glob must be a nonempty positive glob"));
             }
-            let override_root =
-                if self.sandbox.is_unrestricted() && !path.starts_with(self.sandbox.root()) {
-                    if path.is_file() {
-                        path.parent().unwrap_or(path.as_path())
-                    } else {
-                        path.as_path()
-                    }
-                } else {
-                    self.sandbox.root()
-                };
+            // Globs are relative to the workspace root, or to the search
+            // subpath when it lives outside it (extra read roots, unrestricted).
+            let override_root = if path.starts_with(self.sandbox.root()) {
+                self.sandbox.root()
+            } else if path.is_file() {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
             let mut builder = OverrideBuilder::new(override_root);
             builder.add(glob)?;
             Some(builder.build()?)
@@ -357,8 +390,16 @@ impl AgentTools {
         };
         let mut output = String::new();
         let mut hits = 0;
+        let mut redacted = 0usize;
         let mut limited = max_hits == 0;
-        for entry in walk(&path, &self.sandbox).build() {
+        let mut searcher = SearcherBuilder::new();
+        searcher
+            .line_number(true)
+            .before_context(context)
+            .after_context(context)
+            .binary_detection(BinaryDetection::quit(b'\0'))
+            .heap_limit(Some(MAX_FILE_BYTES as usize));
+        for entry in walk(path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
@@ -382,27 +423,37 @@ impl AgentTools {
             {
                 continue;
             }
-            let safe_path = self.sandbox.resolve_existing(entry.path())?;
+            let safe_path = self.sandbox.resolve_existing_readable(entry.path())?;
+            if self.redactor.is_sensitive_file(&safe_path.path) {
+                continue;
+            }
+            let relative = safe_path.display_path.clone();
+            // The whole file is redacted before matching, so a multi-line
+            // secret is hidden even when only one of its lines is a hit.
+            let source = match read_lossy(&safe_path.path) {
+                Ok(Some(source)) => source,
+                Ok(None) => continue,
+                Err(error) => {
+                    output.push_str(&format!("{relative}: [search warning] {error}\n"));
+                    continue;
+                }
+            };
+            let (source, secrets) = self
+                .redactor
+                .redact_counted(text_kind_for_path(&safe_path.path), &source);
+            redacted += secrets;
             let mut sink = SearchSink::new(max_hits - hits, context, self.response_bytes);
-            let result = SearcherBuilder::new()
-                .line_number(true)
-                .before_context(context)
-                .after_context(context)
-                .binary_detection(BinaryDetection::quit(b'\0'))
-                .heap_limit(Some(MAX_FILE_BYTES as usize))
-                .build()
-                .search_path(&matcher, &safe_path, &mut sink);
-            if let Err(error) = result {
-                output.push_str(&format!(
-                    "{}: [search warning] {error}\n",
-                    self.relative(&safe_path)
-                ));
+            if let Err(error) =
+                searcher
+                    .build()
+                    .search_reader(&matcher, Cursor::new(source.as_bytes()), &mut sink)
+            {
+                output.push_str(&format!("{relative}: [search warning] {error}\n"));
                 continue;
             }
             if sink.binary {
                 continue;
             }
-            let relative = self.relative(&safe_path);
             for (line, text) in sink.rows {
                 output.push_str(&format!("{relative}:{line}: {text}\n"));
                 if output.len() >= self.response_bytes {
@@ -419,28 +470,41 @@ impl AgentTools {
         if hits == 0 && output.is_empty() {
             output.push_str("(no matches)\n");
         }
-        Ok(output)
+        let (text, additional) = self.redactor.redact_counted(TextKind::Source, &output);
+        Ok(ToolText {
+            text,
+            redacted: redacted + additional,
+        })
     }
 
     pub fn batch_read(&self, args: BatchReadArgs) -> String {
-        self.bounded_read(self.batch_read_inner(args, &CancellationToken::new()))
+        self.bounded_text(self.batch_read_inner(args, &CancellationToken::new()))
+            .text
     }
 
     pub(super) fn batch_read_inner(
         &self,
         args: BatchReadArgs,
         cancel: &CancellationToken,
-    ) -> ToolResult<String> {
+    ) -> ToolResult<ToolText> {
         if args.items.len() > 8 {
             return Err(problem("batch_read accepts at most 8 fragments"));
         }
         let mut fragments = Vec::new();
+        let mut redacted = 0usize;
         for item in args.items {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
-            let path = self.resolve_path(&item.path)?;
-            let text = read_text(&path)?;
+            let resolved = self.resolve_read_path(&item.path)?;
+            let (path, path_hits) = self
+                .redactor
+                .redact_counted(TextKind::Source, &resolved.display_path);
+            redacted += path_hits;
+            let text = read_text(&resolved.path)?;
+            // The hash covers the raw bytes on disk, never the redacted view:
+            // safe_patch compares it against the file it is about to replace.
+            let sha256 = crate::read_output::sha256_hex(text.as_bytes());
             let total = text.lines().count();
             let start = item.start_line.unwrap_or(1);
             if start == 0 || item.end_line.is_some_and(|end| end < start) {
@@ -449,126 +513,57 @@ impl AgentTools {
                 ));
             }
             let end = item.end_line.unwrap_or(total).min(total);
+            let (text, secrets) = self
+                .redactor
+                .redact_counted(text_kind_for_path(&resolved.path), &text);
+            redacted += secrets;
             fragments.push(crate::read_output::Fragment {
-                path: self.relative(&path),
+                path,
                 text,
                 start,
                 end,
+                sha256: sha256[..16].to_owned(),
+                total,
             });
         }
-        Ok(crate::read_output::render(
-            &fragments,
-            self.response_bytes,
-            cancel,
-        )?)
+        Ok(ToolText {
+            text: crate::read_output::render(&fragments, self.response_bytes, cancel)?,
+            redacted,
+        })
     }
 
     pub async fn git_diff(&self, args: GitDiffArgs, cancel: CancellationToken) -> String {
-        // git_diff applies its own per-call limit and structured footer; do not
-        // re-truncate it through the generic read-only output wrapper.
+        // git_diff applies its own per-call limit and structured footer; it is
+        // never re-truncated through the generic read-only output wrapper.
+        self.git_diff_inner(args, cancel).await.text
+    }
+
+    pub(super) async fn git_diff_inner(
+        &self,
+        args: GitDiffArgs,
+        cancel: CancellationToken,
+    ) -> ToolText {
         let _operation = self.mutation.lock().await;
         let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
-        crate::git_diff::diff(&self.sandbox, args, self.response_bytes, cancel)
-            .await
-            .unwrap_or_else(|error| {
-                truncate_utf8(&format!("[ERROR] {error}"), max_bytes.max(256), TRUNCATED)
-            })
-    }
-}
-
-fn signature(line: usize, tokens: TokenStream, output: &mut Vec<String>) {
-    output.push(format!("L{line} {}", clip_chars(&tokens.to_string(), 500)));
-}
-
-fn without_empty_body(tokens: TokenStream) -> TokenStream {
-    let mut tokens = tokens.into_iter().collect::<Vec<_>>();
-    if matches!(tokens.last(), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace && group.stream().is_empty())
-    {
-        tokens.pop();
-    }
-    tokens.into_iter().collect()
-}
-
-fn outline_items(items: &[syn::Item], output: &mut Vec<String>) {
-    for item in items {
-        match item {
-            syn::Item::Mod(item) => {
-                let (vis, ident) = (&item.vis, &item.ident);
-                signature(
-                    item.mod_token.span.start().line,
-                    quote!(#vis mod #ident),
-                    output,
-                );
-                if let Some((_, items)) = &item.content {
-                    outline_items(items, output);
+        match crate::git_diff::diff(
+            &self.sandbox,
+            args,
+            self.response_bytes,
+            &self.redactor,
+            cancel,
+        )
+        .await
+        {
+            Ok((text, redacted)) => ToolText { text, redacted },
+            Err(error) => {
+                let (text, redacted) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &format!("[ERROR] {error}"));
+                ToolText {
+                    text: truncate_utf8(&text, max_bytes.max(256), TRUNCATED),
+                    redacted,
                 }
             }
-            syn::Item::Struct(item) => {
-                let (vis, ident, generics, clause) = (
-                    &item.vis,
-                    &item.ident,
-                    &item.generics,
-                    &item.generics.where_clause,
-                );
-                signature(
-                    item.struct_token.span.start().line,
-                    quote!(#vis struct #ident #generics #clause),
-                    output,
-                );
-            }
-            syn::Item::Enum(item) => {
-                let (vis, ident, generics, clause) = (
-                    &item.vis,
-                    &item.ident,
-                    &item.generics,
-                    &item.generics.where_clause,
-                );
-                signature(
-                    item.enum_token.span.start().line,
-                    quote!(#vis enum #ident #generics #clause),
-                    output,
-                );
-            }
-            syn::Item::Trait(item) => {
-                let mut header = item.clone();
-                header.attrs.clear();
-                header.items.clear();
-                signature(
-                    item.trait_token.span.start().line,
-                    without_empty_body(header.to_token_stream()),
-                    output,
-                );
-                for member in &item.items {
-                    if let syn::TraitItem::Fn(member) = member {
-                        signature(
-                            member.sig.fn_token.span.start().line,
-                            member.sig.to_token_stream(),
-                            output,
-                        );
-                    }
-                }
-            }
-            syn::Item::Impl(item) => {
-                let mut header = item.clone();
-                header.attrs.clear();
-                header.items.clear();
-                signature(
-                    item.impl_token.span.start().line,
-                    without_empty_body(header.to_token_stream()),
-                    output,
-                );
-                for member in &item.items {
-                    if let syn::ImplItem::Fn(member) = member {
-                        let (vis, sig) = (&member.vis, &member.sig);
-                        signature(sig.fn_token.span.start().line, quote!(#vis #sig), output);
-                    }
-                }
-            }
-            syn::Item::Fn(item) => {
-                let (vis, sig) = (&item.vis, &item.sig);
-                signature(sig.fn_token.span.start().line, quote!(#vis #sig), output);
-            }
-            _ => {}
         }
     }
 }

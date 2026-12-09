@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
@@ -12,7 +12,10 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::guard::truncate_utf8;
+use crate::redact::{Redactor, TextKind};
+use crate::runtime_state::ManagedTaskRequest;
 use crate::sandbox::{SandboxError, SandboxPath};
+use crate::write_fence::WriteFence;
 
 const TASKS_PATH: &str = ".mcp-trash/tasks.json";
 const MAX_TASK_HISTORY: usize = 20;
@@ -50,9 +53,10 @@ pub enum TaskBusError {
     InvalidInput(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    #[default]
     Pending,
     Claimed,
     Running,
@@ -63,6 +67,7 @@ pub enum TaskStatus {
     NeedsHuman,
     Cancelled,
     TimedOut,
+    RateLimited,
 }
 
 impl TaskStatus {
@@ -163,6 +168,8 @@ pub struct TaskReport {
     #[serde(default)]
     pub acceptance_passed: Option<bool>,
     pub reported_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_summary: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +182,7 @@ pub struct ReportSubmission {
     pub questions: Vec<String>,
     pub risk_points: Vec<String>,
     pub acceptance_passed: Option<bool>,
+    pub symbol_summary: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +195,7 @@ pub struct AcceptanceRecordInput {
     pub blockers: Vec<String>,
     pub questions: Vec<String>,
     pub risk_points: Vec<String>,
+    pub symbol_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +204,8 @@ pub struct TaskRecord {
     pub mode: String,
     pub status: TaskStatus,
     pub prompt: String,
+    #[serde(default)]
+    pub prompt_redactions: usize,
     #[serde(default)]
     pub constraints: Vec<String>,
     #[serde(default)]
@@ -217,6 +228,14 @@ pub struct TaskRecord {
     pub nonce: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub allowed_write_globs: Vec<String>,
+    #[serde(default)]
+    pub forbidden_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_branch: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
     pub review_feedback: Option<String>,
     pub base_head: Option<String>,
     #[serde(default)]
@@ -254,6 +273,16 @@ pub struct SubmitTaskRequest {
     pub template: Option<TaskTemplate>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub allowed_write_globs: Vec<String>,
+    #[serde(default)]
+    pub forbidden_paths: Vec<String>,
+    #[serde(default)]
+    pub managed: Option<ManagedTaskRequest>,
+    #[serde(default)]
+    pub lease_owner: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
     #[serde(default)]
     pub review_feedback: Option<String>,
     #[serde(default)]
@@ -335,6 +364,8 @@ pub struct TaskBus {
     sandbox: SandboxPath,
     state: Mutex<BusState>,
     notify_tx: watch::Sender<u64>,
+    redactor: RwLock<Arc<Redactor>>,
+    global_storage: Option<PathBuf>,
 }
 
 impl TaskBus {
@@ -358,7 +389,21 @@ impl TaskBus {
                 seq: initial_seq,
             }),
             notify_tx,
+            redactor: RwLock::new(Arc::new(Redactor::default())),
+            global_storage: None,
         })
+    }
+
+    /// Opens the gateway store, using pre-upgrade workspace history on first use.
+    pub fn with_global_storage(mut self, path: PathBuf) -> Result<Self, TaskBusError> {
+        if let Some(data) = read_store(&path)? {
+            let guard = self.state.get_mut().expect("task bus mutex poisoned");
+            guard.data = data;
+            guard.seq = guard.data.tasks.iter().map(|t| t.seq).max().unwrap_or(0);
+            self.notify_tx.send_replace(guard.seq);
+        }
+        self.global_storage = Some(path);
+        Ok(self)
     }
 
     pub fn with_unrestricted(mut self, enabled: bool) -> Self {
@@ -366,7 +411,82 @@ impl TaskBus {
         self
     }
 
+    pub fn with_redactor(self, redactor: Arc<Redactor>) -> Self {
+        self.set_redactor(redactor);
+        self
+    }
+
+    pub fn set_redactor(&self, redactor: Arc<Redactor>) {
+        *self.redactor.write().expect("task redaction lock poisoned") = redactor;
+    }
+
+    fn redactor(&self) -> Arc<Redactor> {
+        self.redactor
+            .read()
+            .expect("task redaction lock poisoned")
+            .clone()
+    }
+
+    pub fn active_write_fence(&self) -> Result<WriteFence, TaskBusError> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        match guard
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| !task.status.is_terminal())
+        {
+            Some(task) => task_write_fence(&task.allowed_write_globs, &task.forbidden_paths),
+            None => Ok(WriteFence::default()),
+        }
+    }
+
+    pub(crate) fn can_mutate_isolation(&self, branch: &str) -> bool {
+        self.state
+            .lock()
+            .expect("task bus mutex poisoned")
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| !task.status.is_terminal())
+            .is_some_and(|task| {
+                task.isolation_branch.as_deref() == Some(branch)
+                    && !task.template.is_some_and(TaskTemplate::is_read_only)
+            })
+    }
+
+    fn report_summary(&self, text: &str) -> String {
+        let (safe, _) = self.redactor().redact_counted(TextKind::Source, text);
+        truncate_utf8(&safe, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]")
+    }
+
+    fn persist(&self, data: &TaskStoreData) -> Result<(), TaskBusError> {
+        let redactor = self.redactor();
+        let mut safe = data.clone();
+        for task in &mut safe.tasks {
+            Self::redact_task(&redactor, task);
+        }
+        if let Some(path) = &self.global_storage {
+            crate::runtime_state::write_json(path, &safe)?;
+            Ok(())
+        } else {
+            persist_store(&self.sandbox, &safe)
+        }
+    }
+
     pub fn submit_task(&self, req: SubmitTaskRequest) -> Result<TaskRecord, TaskBusError> {
+        self.submit_task_at(req, &self.sandbox, None, None)
+    }
+
+    pub fn submit_task_at(
+        &self,
+        req: SubmitTaskRequest,
+        sandbox: &SandboxPath,
+        id: Option<String>,
+        isolation_branch: Option<String>,
+    ) -> Result<TaskRecord, TaskBusError> {
+        task_write_fence(&req.allowed_write_globs, &req.forbidden_paths)?;
         if req.prompt.trim().is_empty() {
             return Err(TaskBusError::InvalidInput(
                 "prompt must not be empty".into(),
@@ -380,7 +500,7 @@ impl TaskBus {
             }
         }
         if let Some(ref cwd) = req.acceptance_cwd {
-            crate::shell::resolve_cwd_with_sandbox(&self.sandbox, Some(cwd)).map_err(|err| {
+            crate::shell::resolve_cwd_with_sandbox(sandbox, Some(cwd)).map_err(|err| {
                 TaskBusError::InvalidInput(format!("invalid acceptance_cwd '{cwd}': {err}"))
             })?;
         }
@@ -434,11 +554,15 @@ impl TaskBus {
         }
 
         next_seq = next_seq.saturating_add(1);
+        let (safe_prompt, prompt_redactions) = self
+            .redactor()
+            .redact_counted(TextKind::Source, &req.prompt);
         let record = TaskRecord {
-            task_id: generate_task_id(),
+            task_id: id.unwrap_or_else(generate_task_id),
             mode,
             status: TaskStatus::Pending,
-            prompt: truncate_utf8(&req.prompt, MAX_PROMPT_BYTES, "\n[prompt truncated]"),
+            prompt: truncate_utf8(&safe_prompt, MAX_PROMPT_BYTES, "\n[prompt truncated]"),
+            prompt_redactions,
             constraints: req.constraints,
             acceptance_criteria: req.acceptance_criteria,
             acceptance_commands: req.acceptance_commands,
@@ -453,6 +577,10 @@ impl TaskBus {
                 .filter(|t| t.is_read_only())
                 .map(|_| generate_nonce()),
             context_files: req.context_files,
+            allowed_write_globs: req.allowed_write_globs,
+            forbidden_paths: req.forbidden_paths,
+            isolation_branch,
+            managed: req.managed.is_some(),
             review_feedback: req.review_feedback,
             base_head: req.base_head,
             batch_id: req.batch_id,
@@ -465,10 +593,22 @@ impl TaskBus {
             seq: next_seq,
         };
         next_data.tasks.push(record.clone());
-        let excess = next_data.tasks.len().saturating_sub(MAX_TASK_HISTORY);
-        next_data.tasks.drain(..excess);
+        let mut excess = next_data
+            .tasks
+            .iter()
+            .filter(|task| !task.managed)
+            .count()
+            .saturating_sub(MAX_TASK_HISTORY);
+        next_data.tasks.retain(|task| {
+            if !task.managed && excess > 0 {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
 
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         guard.heartbeat.total_calls_for_task = 0;
@@ -516,7 +656,7 @@ impl TaskBus {
         }
         let record = task.clone();
         if pending || needs_nonce {
-            persist_store(&self.sandbox, &next_data)?;
+            self.persist(&next_data)?;
             guard.data = next_data;
             guard.seq = next_seq;
             let _ = self.notify_tx.send(next_seq);
@@ -538,6 +678,7 @@ impl TaskBus {
             questions,
             risk_points,
             acceptance_passed,
+            symbol_summary,
         } = submission;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
@@ -565,17 +706,18 @@ impl TaskBus {
         task.seq = next_seq;
         task.report = Some(TaskReport {
             status,
-            summary: truncate_utf8(&summary, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]"),
+            summary: self.report_summary(&summary),
             changed_files,
             verification,
             blockers,
             questions,
             risk_points,
             acceptance_passed,
+            symbol_summary,
             reported_at: timestamp,
         });
         let record = task.clone();
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
@@ -596,6 +738,7 @@ impl TaskBus {
             blockers,
             questions,
             risk_points,
+            symbol_summary,
         } = input;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
@@ -630,17 +773,18 @@ impl TaskBus {
         task.seq = next_seq;
         task.report = Some(TaskReport {
             status: ReportStatus::Completed,
-            summary: truncate_utf8(&summary, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]"),
+            summary: self.report_summary(&summary),
             changed_files,
             verification,
             blockers,
             questions,
             risk_points,
             acceptance_passed: Some(true),
+            symbol_summary,
             reported_at: timestamp,
         });
         let record = task.clone();
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
@@ -661,6 +805,7 @@ impl TaskBus {
             mut blockers,
             questions,
             risk_points,
+            symbol_summary,
         } = input;
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
@@ -711,20 +856,21 @@ impl TaskBus {
             ));
             task.report = Some(TaskReport {
                 status: ReportStatus::Failed,
-                summary: truncate_utf8(&summary, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]"),
+                summary: self.report_summary(&summary),
                 changed_files,
                 verification,
                 blockers,
                 questions,
                 risk_points,
                 acceptance_passed: Some(false),
+                symbol_summary,
                 reported_at: timestamp,
             });
         } else if task.status != TaskStatus::Running {
             task.status = TaskStatus::Running;
         }
         let record = task.clone();
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
@@ -750,7 +896,7 @@ impl TaskBus {
         task.completed_at = Some(timestamp);
         task.seq = next_seq;
         let record = task.clone();
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
@@ -802,23 +948,19 @@ impl TaskBus {
             };
             task.report = Some(TaskReport {
                 status: report_status,
-                summary: truncate_utf8(
-                    req.summary.as_deref().unwrap_or(""),
-                    MAX_REPORT_SUMMARY_BYTES,
-                    "
-[summary truncated]",
-                ),
+                summary: self.report_summary(req.summary.as_deref().unwrap_or("")),
                 changed_files: req.changed_files,
                 verification: req.verification,
                 blockers: req.blockers,
                 questions: req.questions,
                 risk_points: req.risk_points,
                 acceptance_passed: None,
+                symbol_summary: None,
                 reported_at: timestamp,
             });
         }
         let record = task.clone();
-        persist_store(&self.sandbox, &next_data)?;
+        self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
@@ -850,6 +992,42 @@ impl TaskBus {
             mcp_heartbeat: guard.heartbeat.clone(),
             seq: guard.seq,
         })
+    }
+
+    pub fn public_snapshot(&self, mut snapshot: TaskSnapshot) -> TaskSnapshot {
+        Self::redact_task(&self.redactor(), &mut snapshot.task);
+        snapshot
+    }
+
+    fn redact_task(redactor: &Redactor, task: &mut TaskRecord) {
+        task.prompt = redactor.redact(TextKind::Source, &task.prompt);
+        redactor.redact_list(TextKind::Source, &mut task.constraints);
+        redactor.redact_list(TextKind::Source, &mut task.acceptance_criteria);
+        redactor.redact_list(TextKind::Output, &mut task.acceptance_commands);
+        redactor.redact_list(TextKind::Source, &mut task.context_files);
+        if let Some(feedback) = &mut task.review_feedback {
+            *feedback = redactor.redact(TextKind::Source, feedback);
+        }
+        if let Some(report) = &mut task.report {
+            report.summary = redactor.redact(TextKind::Source, &report.summary);
+            redactor.redact_list(TextKind::Source, &mut report.changed_files);
+            redactor.redact_list(TextKind::Source, &mut report.blockers);
+            redactor.redact_list(TextKind::Source, &mut report.questions);
+            redactor.redact_list(TextKind::Source, &mut report.risk_points);
+            if let Some(value) = &mut report.verification {
+                *value = redactor.redact(TextKind::Output, value);
+            }
+            if let Some(value) = &mut report.symbol_summary {
+                *value = redactor.redact(TextKind::Source, value);
+            }
+        }
+        for attempt in &mut task.acceptance_history {
+            for result in &mut attempt.results {
+                let kind = crate::redact::text_kind_for_command(&result.command);
+                result.command = redactor.redact(kind, &result.command);
+                result.output_tail = redactor.redact(kind, &result.output_tail);
+            }
+        }
     }
 
     pub async fn wait_for_change(
@@ -949,6 +1127,11 @@ impl TaskBus {
             .in_flight_calls
     }
 }
+fn task_write_fence(allowed: &[String], forbidden: &[String]) -> Result<WriteFence, TaskBusError> {
+    WriteFence::new(allowed.iter().cloned(), forbidden.iter().cloned())
+        .map_err(|error| TaskBusError::InvalidInput(error.to_string()))
+}
+
 fn storage_path(sandbox: &SandboxPath) -> Result<PathBuf, TaskBusError> {
     for path in [
         sandbox.root().join(".mcp-trash"),
@@ -959,6 +1142,17 @@ fn storage_path(sandbox: &SandboxPath) -> Result<PathBuf, TaskBusError> {
         }
     }
     Ok(sandbox.resolve_for_write(TASKS_PATH)?)
+}
+
+fn read_store(path: &Path) -> Result<Option<TaskStoreData>, TaskBusError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+        }
+        Ok(_) => Err(TaskBusError::UnsafeStorage(path.to_path_buf())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn persist_store(sandbox: &SandboxPath, data: &TaskStoreData) -> Result<(), TaskBusError> {
@@ -1016,6 +1210,11 @@ mod tests {
             max_acceptance_retries: None,
             template: None,
             context_files: vec!["src/main.rs".into()],
+            allowed_write_globs: vec![],
+            forbidden_paths: vec![],
+            managed: None,
+            lease_owner: None,
+            workspace_root: None,
             review_feedback: None,
             base_head: Some("abc1234".into()),
             batch_id: None,
@@ -1121,6 +1320,7 @@ mod tests {
                 questions: vec![],
                 risk_points: vec![],
                 acceptance_passed: None,
+                symbol_summary: None,
             },
         )
         .unwrap();

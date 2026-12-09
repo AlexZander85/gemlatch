@@ -5,17 +5,18 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::cdp::{CdpClient, activate_tab, close_tab, list_targets};
+use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, attach_files, ensure_ui_mode, ensure_web_model_candidates,
     extract_nonce_result, parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up,
     send_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
+use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
 
-use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_and_validate_attachments};
+use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
@@ -58,6 +59,7 @@ struct DelegatePage<'a> {
     web_meta: WebSessionMeta,
     workspace_root: Option<&'a Path>,
     validated_attachments: &'a [PathBuf],
+    redactor: &'a Redactor,
     started: Instant,
 }
 
@@ -65,7 +67,8 @@ struct DelegatePage<'a> {
 enum HumanBlock {
     ApprovalCard,
     Login,
-    CaptchaOrRateLimit,
+    Captcha,
+    RateLimited(u64),
 }
 
 impl HumanBlock {
@@ -74,8 +77,14 @@ impl HumanBlock {
             Some(Self::ApprovalCard)
         } else if probe.login_redirect {
             Some(Self::Login)
-        } else if probe.captcha_or_rate_limit {
-            Some(Self::CaptchaOrRateLimit)
+        } else if probe.captcha_required {
+            Some(Self::Captcha)
+        } else if probe.rate_limited {
+            Some(Self::RateLimited(
+                probe
+                    .retry_after_sec
+                    .unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC),
+            ))
         } else {
             None
         }
@@ -85,9 +94,8 @@ impl HumanBlock {
         match self {
             Self::ApprovalCard => "Gemini Web is showing an Allow/Deny approval card in Chrome.",
             Self::Login => "Chrome redirected to Google login. Sign in to Gemini Web and retry.",
-            Self::CaptchaOrRateLimit => {
-                "Gemini Web displayed a captcha or rate-limit prompt. Resolve it in Chrome."
-            }
+            Self::Captcha => "Gemini Web displayed a captcha. Resolve it in Chrome.",
+            Self::RateLimited(_) => "Gemini Web reached the selected model's rate limit.",
         }
     }
 }
@@ -128,6 +136,7 @@ impl DelegatePage<'_> {
             envelope,
             workspace_root: self.workspace_root,
             report_path_override: self.opts.report_path.as_deref(),
+            redactor: self.redactor,
         }
     }
 
@@ -164,6 +173,37 @@ impl DelegatePage<'_> {
         block: HumanBlock,
         reply_preview: &str,
     ) -> DelegateReport {
+        if let HumanBlock::RateLimited(retry) = block {
+            let model = self
+                .web_meta
+                .web_model
+                .as_deref()
+                .or_else(|| self.opts.web_model_candidates.first().map(String::as_str))
+                .unwrap_or("*");
+            let _ = post_json::<Value>(
+                self.opts.port,
+                "/local/models/cooldowns",
+                &json!({"model": model, "retry_after_sec": retry}),
+                Duration::from_secs(4),
+            )
+            .await;
+            let reason = block.reason();
+            let _ = finalize_remote(
+                self.opts.port,
+                self.task_id,
+                FinalizeRemoteInput::new(TaskStatus::RateLimited, reason),
+            )
+            .await;
+            let mut report = build_final_report(
+                &self.report_context(envelope),
+                TaskStatus::RateLimited,
+                Some(self.capture_reply(reply_preview).await),
+                Some(reason.into()),
+            );
+            report.retry_after_sec = Some(retry);
+            update_persisted_full_report(&mut report);
+            return report;
+        }
         let approval_card = matches!(block, HumanBlock::ApprovalCard);
         if approval_card {
             eprintln!(
@@ -226,10 +266,41 @@ impl DelegatePage<'_> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PreparedDelegate {
+    pub(super) opts: DelegateOptions,
+    pub(super) submitted: SubmitResponse,
+    workspace_root: Option<PathBuf>,
+    validated_attachments: Vec<PathBuf>,
+    selectors: DomSelectors,
+    targets: Vec<CdpTarget>,
+    redaction_policy: Option<WorkspaceInfoResponse>,
+}
+
+impl PreparedDelegate {
+    pub(super) fn session_url(&self) -> String {
+        if self.opts.continue_chat {
+            self.workspace_root
+                .as_deref()
+                .and_then(load_session)
+                .map(|session| session.chat_url)
+                .unwrap_or_else(|| super::GEMINI_APP_URL.into())
+        } else {
+            super::GEMINI_APP_URL.into()
+        }
+    }
+}
+
 pub(super) async fn execute_delegate_internal(
     opts: DelegateOptions,
 ) -> Result<DelegateReport, DelegateError> {
-    let started = Instant::now();
+    let prepared = Box::pin(prepare_delegate(opts)).await?;
+    Box::pin(execute_prepared(prepared)).await
+}
+
+pub(super) async fn prepare_delegate(
+    mut opts: DelegateOptions,
+) -> Result<PreparedDelegate, DelegateError> {
     let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
@@ -317,37 +388,48 @@ pub(super) async fn execute_delegate_internal(
         }
     }
 
+    let workspace_info =
+        get_json::<WorkspaceInfoResponse>(opts.port, "/local/workspace", Duration::from_secs(3))
+            .await;
+    let redactor = match &workspace_info {
+        Ok(info) => info.redactor()?,
+        Err(_) if health.redaction.is_none() => Redactor::default(),
+        Err(err) => {
+            return Err(classify_http_error(
+                err,
+                "failed to fetch gateway redaction policy",
+            ));
+        }
+    };
+    redactor.redact_list(TextKind::Source, &mut opts.constraints);
+    redactor.redact_list(TextKind::Source, &mut opts.acceptance_criteria);
+    if let Some(feedback) = &mut opts.review_feedback {
+        *feedback = redactor.redact(TextKind::Source, feedback);
+    }
     let validated_attachments = if opts.attachments.is_empty() {
         Vec::new()
     } else {
-        let ws_info = get_json::<WorkspaceInfoResponse>(
-            opts.port,
-            "/local/workspace",
-            Duration::from_secs(3),
-        )
-        .await
-        .map_err(|err| classify_http_error(&err, "failed to fetch workspace policy"))?;
+        let ws_info = workspace_info
+            .as_ref()
+            .map_err(|err| classify_http_error(err, "failed to fetch workspace policy"))?;
         let policy = AttachmentPolicy {
             workspace_root: PathBuf::from(&ws_info.root),
             read_roots: ws_info
                 .read_roots
-                .into_iter()
+                .iter()
                 .map(|rr| ReadRootSpec {
-                    alias: Some(rr.alias),
-                    path: PathBuf::from(rr.root),
+                    alias: Some(rr.alias.clone()),
+                    path: PathBuf::from(&rr.root),
                 })
                 .collect(),
-            protected_paths: ws_info
-                .protected_paths
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
+            protected_paths: ws_info.protected_paths.iter().map(PathBuf::from).collect(),
             unrestricted_fs: ws_info.unrestricted_fs,
             attach_any: opts.attach_any,
         };
-        resolve_and_validate_attachments(&opts.attachments, &policy)?
+        resolve_attachments(&opts.attachments, &policy, &redactor)?
     };
 
+    super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
     let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
         .await
         .map_err(|err| {
@@ -382,12 +464,58 @@ pub(super) async fn execute_delegate_internal(
             "review_feedback": opts.review_feedback,
             "batch_id": opts.batch_id,
             "batch_index": opts.batch_index,
+            "allowed_write_globs": opts.allowed_write_globs,
+            "forbidden_paths": opts.forbidden_paths,
+            "managed": opts.managed,
+            "lease_owner": opts.lease_owner,
+            "workspace_root": workspace_root,
             "force": opts.force,
         }),
-        Duration::from_secs(5),
+        Duration::from_secs(if opts.managed.is_some() { 70 } else { 5 }),
     )
     .await
     .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
+    if let Some(root) = &submitted.root {
+        workspace_root = Some(root.clone());
+    }
+    if opts.managed.is_some() {
+        opts.workspace = None;
+        opts.persist_session &= submitted.isolation_branch.is_none();
+    }
+    let redaction_policy = workspace_info.ok();
+    Ok(PreparedDelegate {
+        opts,
+        submitted,
+        workspace_root,
+        validated_attachments,
+        selectors,
+        targets,
+        redaction_policy,
+    })
+}
+
+pub(super) async fn execute_prepared(
+    prepared: PreparedDelegate,
+) -> Result<DelegateReport, DelegateError> {
+    let started = Instant::now();
+    let PreparedDelegate {
+        mut opts,
+        submitted,
+        workspace_root,
+        validated_attachments,
+        selectors,
+        targets,
+        redaction_policy,
+    } = prepared;
+    let redactor = redaction_policy
+        .as_ref()
+        .map(WorkspaceInfoResponse::redactor)
+        .transpose()?
+        .unwrap_or_default();
+    opts.prompt = redactor.redact(TextKind::Source, &opts.prompt);
+    if let Some(path) = &submitted.report_path {
+        opts.report_path = Some(path.clone());
+    }
     let task_id = submitted.task_id;
 
     let session = if opts.continue_chat {
@@ -446,36 +574,38 @@ pub(super) async fn execute_delegate_internal(
         web_meta: WebSessionMeta::default(),
         workspace_root: workspace_root.as_deref(),
         validated_attachments: &validated_attachments,
+        redactor: &redactor,
         started,
     };
-    let baseline_replies = match page.prepare_and_send(session.as_ref(), skip_mention).await {
-        Ok(baseline_replies) => baseline_replies,
-        Err(StartError::NeedsHuman {
-            block,
-            url,
-            last_reply_preview,
-        }) => {
-            if !url.is_empty() {
-                page.current_url = url;
+    let baseline_replies =
+        match Box::pin(page.prepare_and_send(session.as_ref(), skip_mention)).await {
+            Ok(baseline_replies) => baseline_replies,
+            Err(StartError::NeedsHuman {
+                block,
+                url,
+                last_reply_preview,
+            }) => {
+                if !url.is_empty() {
+                    page.current_url = url;
+                }
+                let report = page.finish_human(None, block, &last_reply_preview).await;
+                if matches!(block, HumanBlock::ApprovalCard)
+                    && opts.persist_session
+                    && is_specific_gemini_chat_url(&page.current_url)
+                    && let Some(root) = page.workspace_root
+                {
+                    let _ = save_session(root, &page.session(target.id));
+                }
+                return Ok(report);
             }
-            let report = page.finish_human(None, block, &last_reply_preview).await;
-            if matches!(block, HumanBlock::ApprovalCard)
-                && opts.persist_session
-                && is_specific_gemini_chat_url(&page.current_url)
-                && let Some(root) = page.workspace_root
-            {
-                let _ = save_session(root, &page.session(target.id));
+            Err(StartError::Delegate(err)) => {
+                if opened_new_tab {
+                    let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+                }
+                let _ = cancel_remote(opts.port, &task_id, false).await;
+                return Err(err);
             }
-            return Ok(report);
-        }
-        Err(StartError::Delegate(err)) => {
-            if opened_new_tab {
-                let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
-            }
-            let _ = cancel_remote(opts.port, &task_id, false).await;
-            return Err(err);
-        }
-    };
+        };
     let mut session_state = page.session(target.id);
     let mut last_saved_url = if is_specific_gemini_chat_url(&session_state.chat_url) {
         session_state.chat_url.clone()
@@ -488,13 +618,13 @@ pub(super) async fn execute_delegate_internal(
         let _ = save_session(root, &session_state);
     }
 
-    let mut report = watchdog_loop(
+    let mut report = Box::pin(watchdog_loop(
         page,
         baseline_replies,
         submitted.seq,
         &mut session_state,
         &mut last_saved_url,
-    )
+    ))
     .await?;
 
     if opts.cross_review && report.status == TaskStatus::Completed {
@@ -543,6 +673,7 @@ impl DelegatePage<'_> {
                 .map_err(StartError::from_dom)?
                 .value;
             if let Some(block) = HumanBlock::from_probe(&probe) {
+                web_meta.web_model = probe.web_model;
                 return Err(StartError::NeedsHuman {
                     block,
                     url: probe.url,
@@ -677,6 +808,12 @@ impl DelegatePage<'_> {
             baseline_replies = verify.reply_count;
         }
 
+        if let Some(model) = web_meta.web_model.as_deref() {
+            super::worker::ensure_observed_model_ready(opts.port, model)
+                .await
+                .map_err(StartError::Delegate)?;
+        }
+
         if !validated_attachments.is_empty() {
             attach_files(cdp, selectors, validated_attachments)
                 .await
@@ -707,6 +844,7 @@ impl DelegatePage<'_> {
                 validated_attachments.len()
             ));
         }
+        let trigger = self.redactor.redact(TextKind::Source, &trigger);
         send_prompt(cdp, selectors, mention_to_use, &trigger)
             .await
             .map_err(|err| match err {
@@ -975,6 +1113,9 @@ async fn watchdog_loop(
         let envelope = last_envelope.as_ref();
         let fallback = available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
         if let Some(block) = HumanBlock::from_probe(&probe) {
+            if probe.web_model.is_some() {
+                page.web_meta.web_model = probe.web_model.clone();
+            }
             return Ok(page.finish_human(envelope, block, fallback).await);
         }
 
@@ -1287,7 +1428,7 @@ mod tests {
         let probe = PageProbe {
             approval_card_visible: true,
             login_redirect: true,
-            captcha_or_rate_limit: true,
+            captcha_required: true,
             generating: true,
             ..Default::default()
         };

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::guard::truncate_utf8;
+use crate::redact::TextKind;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{AcceptanceAttempt, TaskStatus, TaskTemplate};
 
@@ -16,7 +17,7 @@ use super::{OutputFormat, exit_code_for_status, exit_reason_for_code};
 
 const MAX_WEB_EXCERPT_BYTES: usize = 400;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FullDelegateReport {
     pub task_id: String,
     pub status: TaskStatus,
@@ -44,6 +45,8 @@ pub struct FullDelegateReport {
     pub summary: String,
     pub changed_files: Vec<String>,
     pub verification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_summary: Option<String>,
     pub git_diff_stat: String,
     pub ledger_summary: String,
     #[serde(default)]
@@ -56,9 +59,13 @@ pub struct FullDelegateReport {
     pub action_required: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<CrossReviewSummary>,
+    #[serde(default, flatten)]
+    pub isolation: Option<crate::runtime_state::IsolationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_sec: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct DelegateReport {
     pub task_id: String,
     pub status: TaskStatus,
@@ -88,7 +95,7 @@ pub struct DelegateReport {
     pub risk_points: Vec<String>,
     pub questions: Vec<String>,
     pub blockers: Vec<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_reply_excerpt: Option<String>,
@@ -96,6 +103,10 @@ pub struct DelegateReport {
     pub action_required: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<CrossReviewSummary>,
+    #[serde(default, flatten)]
+    pub isolation: Option<crate::runtime_state::IsolationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_sec: Option<u64>,
 }
 
 pub(super) struct ReportContext<'a> {
@@ -107,9 +118,10 @@ pub(super) struct ReportContext<'a> {
     pub(super) envelope: Option<&'a TaskEnvelope>,
     pub(super) workspace_root: Option<&'a Path>,
     pub(super) report_path_override: Option<&'a Path>,
+    pub(super) redactor: &'a crate::redact::Redactor,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct ReportAssemblyInput {
     pub(super) summary: String,
     pub(super) changed_files: Vec<String>,
@@ -202,6 +214,10 @@ pub(super) fn assemble_and_persist_reports(
     status: TaskStatus,
     input: ReportAssemblyInput,
 ) -> ReportPersistence {
+    let mut payload = serde_json::to_value(input).expect("report fields are serializable");
+    ctx.redactor.redact_value(&mut payload);
+    let input: ReportAssemblyInput =
+        serde_json::from_value(payload).expect("report fields preserve their types");
     let exit_code = exit_code_for_status(status);
     let exit_reason = exit_reason_for_code(exit_code).to_owned();
     let partial_output = has_partial_output(status);
@@ -215,10 +231,17 @@ pub(super) fn assemble_and_persist_reports(
         .unwrap_or("")
         .to_owned();
     let acceptance_attempts = ctx.envelope.map_or(0, |e| e.task.acceptance_attempts);
-    let acceptance_history = ctx
+    let mut acceptance_history = ctx
         .envelope
         .map(|e| e.task.acceptance_history.clone())
         .unwrap_or_default();
+    for attempt in &mut acceptance_history {
+        for result in &mut attempt.results {
+            let kind = crate::redact::text_kind_for_command(&result.command);
+            result.command = ctx.redactor.redact(kind, &result.command);
+            result.output_tail = ctx.redactor.redact(kind, &result.output_tail);
+        }
+    }
     let acceptance_passed = if status == TaskStatus::CompletedUnreported
         && ctx.envelope.is_some_and(|e| {
             !e.task.acceptance_commands.is_empty()
@@ -231,6 +254,15 @@ pub(super) fn assemble_and_persist_reports(
             .or_else(|| acceptance_history.last().map(|a| a.passed))
     };
     let acceptance_summary = format_acceptance_summary(&acceptance_history);
+    let safe = |text: &str| ctx.redactor.redact(TextKind::Source, text);
+    let chat_url = ctx.chat_url.as_deref().map(safe);
+    let ui_mode = ctx.web_meta.ui_mode.as_deref().map(safe);
+    let web_model = ctx.web_meta.web_model.as_deref().map(safe);
+    let requested_models = ctx
+        .requested_models
+        .iter()
+        .map(|model| safe(model))
+        .collect::<Vec<_>>();
 
     let mut full_report = FullDelegateReport {
         task_id: ctx.task_id.to_owned(),
@@ -239,10 +271,10 @@ pub(super) fn assemble_and_persist_reports(
         exit_reason: exit_reason.clone(),
         duration_ms,
         mcp_tool_calls,
-        chat_url: ctx.chat_url.clone(),
-        ui_mode: ctx.web_meta.ui_mode.clone(),
-        web_model: ctx.web_meta.web_model.clone(),
-        requested_models: ctx.requested_models.to_vec(),
+        chat_url: chat_url.clone(),
+        ui_mode: ui_mode.clone(),
+        web_model: web_model.clone(),
+        requested_models: requested_models.clone(),
         report_path: None,
         acceptance_passed,
         acceptance_attempts,
@@ -251,6 +283,10 @@ pub(super) fn assemble_and_persist_reports(
         summary: input.summary.clone(),
         changed_files: input.changed_files.clone(),
         verification: input.verification,
+        symbol_summary: ctx
+            .envelope
+            .and_then(|env| env.task.report.as_ref())
+            .and_then(|report| report.symbol_summary.clone()),
         git_diff_stat: input.git_stat.clone(),
         ledger_summary,
         risk_points: input.risk_points.clone(),
@@ -260,6 +296,8 @@ pub(super) fn assemble_and_persist_reports(
         web_reply_excerpt: input.web_reply_excerpt.clone(),
         action_required: input.action_required.clone(),
         review: None,
+        isolation: None,
+        retry_after_sec: None,
     };
     let saved_to_requested_path = persist_with_recovery(
         &mut full_report,
@@ -283,7 +321,7 @@ pub(super) fn assemble_and_persist_reports(
         None
     };
     let compact_requested_models = if ctx.requested_models.len() > 1 {
-        ctx.requested_models.to_vec()
+        requested_models
     } else {
         Vec::new()
     };
@@ -295,9 +333,9 @@ pub(super) fn assemble_and_persist_reports(
         exit_reason,
         duration_ms,
         mcp_tool_calls,
-        chat_url: ctx.chat_url.clone(),
-        ui_mode: ctx.web_meta.ui_mode.clone(),
-        web_model: ctx.web_meta.web_model.clone(),
+        chat_url,
+        ui_mode,
+        web_model,
         requested_models: compact_requested_models,
         report_path: full_report.report_path,
         acceptance_passed,
@@ -313,6 +351,8 @@ pub(super) fn assemble_and_persist_reports(
         web_reply_excerpt: compact_excerpt,
         action_required: input.action_required,
         review: None,
+        isolation: None,
+        retry_after_sec: None,
     };
     ReportPersistence {
         report,
@@ -324,20 +364,47 @@ pub(super) fn update_persisted_full_report(compact: &mut DelegateReport) {
     let Some(path) = compact.report_path.as_deref().map(Path::new) else {
         return;
     };
-    let update = || {
-        let bytes = fs::read(path)?;
-        let mut full: FullDelegateReport = serde_json::from_slice(&bytes)?;
-        full.exit_code = compact.exit_code;
-        full.exit_reason = compact.exit_reason.clone();
-        full.action_required = compact.action_required.clone();
-        full.review = compact.review.clone();
-        write_full_report(&mut full, path)
-    };
-    if let Err(err) = update() {
+    if let Err(err) = update_managed_full_report(path, compact) {
         let blocker = format!("Could not update report at {}: {err}", path.display());
         eprintln!("gemlatch delegate: {blocker}");
         compact.blockers.insert(0, blocker);
     }
+}
+
+pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::Result<()> {
+    let mut full: FullDelegateReport = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => FullDelegateReport {
+            task_id: compact.task_id.clone(),
+            duration_ms: compact.duration_ms,
+            mcp_tool_calls: compact.mcp_tool_calls,
+            chat_url: compact.chat_url.clone(),
+            ui_mode: compact.ui_mode.clone(),
+            web_model: compact.web_model.clone(),
+            requested_models: compact.requested_models.clone(),
+            acceptance_passed: compact.acceptance_passed,
+            acceptance_attempts: compact.acceptance_attempts,
+            acceptance_summary: compact.acceptance_summary.clone(),
+            summary: compact.summary.clone(),
+            changed_files: compact.changed_files.clone(),
+            git_diff_stat: compact.git_diff_stat.clone(),
+            risk_points: compact.risk_points.clone(),
+            questions: compact.questions.clone(),
+            blockers: compact.blockers.clone(),
+            partial_output: compact.partial_output,
+            web_reply_excerpt: compact.web_reply_excerpt.clone(),
+            ..Default::default()
+        },
+        Err(error) => return Err(error),
+    };
+    full.exit_code = compact.exit_code;
+    full.exit_reason = compact.exit_reason.clone();
+    full.status = compact.status;
+    full.action_required = compact.action_required.clone();
+    full.review = compact.review.clone();
+    full.isolation = compact.isolation.clone();
+    full.retry_after_sec = compact.retry_after_sec;
+    write_full_report(&mut full, path)
 }
 
 fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
@@ -469,6 +536,9 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
             }
         }
         trimmed.git_diff_stat = truncate_utf8(&trimmed.git_diff_stat, cap, "…");
+        if let Some(isolation) = &mut trimmed.isolation {
+            isolation.diff_stat = truncate_utf8(&isolation.diff_stat, cap, "…");
+        }
         trimmed.summary = truncate_utf8(&trimmed.summary, cap.max(128), "…");
         if let Some(ref mut action) = trimmed.action_required {
             *action = truncate_utf8(action, cap.max(64), "…");
@@ -520,7 +590,27 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         }
     }
     trimmed.review = None;
-    serde_json::to_string(&trimmed).unwrap_or_else(|_| "{}".into())
+    for keep_paths in [true, false] {
+        if !keep_paths {
+            trimmed.report_path = None;
+            if let Some(isolation) = &mut trimmed.isolation {
+                isolation.patch_path = None;
+            }
+        }
+        if let Ok(text) = serde_json::to_string(&trimmed)
+            && text.len() <= max_bytes
+        {
+            return text;
+        }
+    }
+    let minimal = serde_json::json!({
+        "task_id": report.task_id, "status": report.status, "exit_code": report.exit_code, "exit_reason": report.exit_reason
+    }).to_string();
+    if minimal.len() <= max_bytes {
+        minimal
+    } else {
+        "{}".into()
+    }
 }
 
 pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_stdout_bytes: usize) {
@@ -539,6 +629,21 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
             );
             if let Some(path) = &report.report_path {
                 out.push_str(&format!("- **Full Report**: `{path}`\n"));
+            }
+            if let Some(isolation) = &report.isolation {
+                out.push_str(&format!(
+                    "- **Isolation branch** `{}`\n",
+                    isolation.isolation_branch
+                ));
+                if let Some(command) = &isolation.merge_command {
+                    out.push_str(&format!("- **Merge command** `{command}`\n"));
+                }
+                if let Some(path) = &isolation.patch_path {
+                    out.push_str(&format!("- **Patch** `{}`\n", path.display()));
+                }
+            }
+            if let Some(retry) = report.retry_after_sec {
+                out.push_str(&format!("- **Retry after** {retry}s\n"));
             }
             if let Some(passed) = report.acceptance_passed {
                 out.push_str(&format!(

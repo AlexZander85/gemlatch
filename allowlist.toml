@@ -13,7 +13,7 @@ enable_delegate = false
 # allow_unrestricted_fs = false
 # Opt-in read_image tool for inspecting PNG/JPEG/WebP/GIF images (off by default).
 # allow_read_image = false
-# Optional extra read-only directories for read_image (array or [extra_read_roots] table).
+# Optional extra directories for read_image, batch_read, code_search, and workspace_snapshot.
 # extra_read_roots = []
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly
@@ -23,6 +23,16 @@ enable_delegate = false
 # Need `cargo run`, `git commit`, etc.? See examples/allowlist.writable.toml and
 # copy what you need into this file. Those presets are not snapshotted and
 # cannot be rolled back.
+
+# Write scopes apply to safe_patch. An empty allowlist does not narrow the workspace.
+allowed_write_globs = []
+forbidden_paths = []
+
+[redaction]
+enabled = true
+block_sensitive_files = true
+# extra_patterns = []
+# allow_paths = []
 
 [presets.cargo_check]
 read_only = true

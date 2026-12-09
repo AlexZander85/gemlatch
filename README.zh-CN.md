@@ -60,6 +60,8 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 ### 子代理模式（`--enable-delegate`）
 额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，并支持通过 `gemlatch delegate --attach <FILE>` 安全上传本机图片、PDF 与文档直达 Gemini 网页端原生视觉能力，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。运行 `gemlatch doctor` 可一键体检网关、delegate 模式、Chrome CDP 与 Gemini 登录/输入框就绪度。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
+运行 `gemlatch delegate --isolate --detach --task-file task.md` 可在干净的 checkout 中后台派单。`gemlatch wait <task_id>` 会返回简要报告，若有独立提交，报告也包含对应的 cherry-pick 命令。
+
 ## 文档索引
 
 | 文档 | 说明 |
@@ -70,6 +72,15 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本发布历史与逐版变更记录 |
+
+## 配套项目
+
+| 项目 | 用途 |
+|---|---|
+| GemLatch | 面向本地编程和 Gemini Web 多模态委派的单二进制 MCP 网关。 |
+| OrchRuntime | 基于 SQLite 的 DAG 调度，支持 Codex 与 GemLatch 并行任务。 [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
+| tracejit | 确定性仓库预检、加密轨迹和发布合规门禁。 [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
+| mergetx | Rust 声明级三路合并、Cargo 校验和 Git 引用原子推进。 [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
 
 ## 开源协议
 

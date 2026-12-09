@@ -5,19 +5,101 @@ use std::path::{Component, Path, PathBuf};
 use ignore::WalkBuilder;
 
 use super::{
-    AgentTools, EXCLUDED, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, TRUNCATED, ToolError, ToolResult,
+    AgentTools, EXCLUDED, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, TRUNCATED, ToolError,
+    ToolResult, ToolText,
 };
 use crate::guard::truncate_utf8;
-use crate::sandbox::SandboxPath;
+use crate::redact::TextKind;
+use crate::sandbox::{ReadablePath, SandboxPath};
 
 impl AgentTools {
-    pub(super) fn bounded_read(&self, result: ToolResult<String>) -> String {
-        let text = result.unwrap_or_else(|error| format!("[ERROR] {error}"));
-        truncate_utf8(&text, self.response_bytes, TRUNCATED)
+    /// Read-only output: redaction already happened inside the tool, before
+    /// this byte budget and before any line slicing.
+    pub(super) fn bounded_text(&self, result: ToolResult<ToolText>) -> ToolText {
+        match result {
+            Ok(output) => ToolText {
+                text: truncate_utf8(&output.text, self.response_bytes, TRUNCATED),
+                redacted: output.redacted,
+            },
+            Err(error) => {
+                let text = format!("[ERROR] {error}");
+                ToolText {
+                    text: truncate_utf8(
+                        &self.redactor.redact(TextKind::Source, &text),
+                        self.response_bytes,
+                        TRUNCATED,
+                    ),
+                    redacted: 0,
+                }
+            }
+        }
+    }
+
+    /// Mutation output (`safe_patch`, `scoped_exec`) keeps its own redaction count.
+    pub(super) fn bounded_mutation_text(&self, result: ToolResult<ToolText>) -> ToolText {
+        match result {
+            Ok(output) => ToolText {
+                text: truncate_utf8(&output.text, MUTATION_RESPONSE_BYTES, TRUNCATED),
+                redacted: output.redacted,
+            },
+            Err(error) => {
+                let text = format!("[ERROR] {error}");
+                ToolText {
+                    text: truncate_utf8(
+                        &self.redactor.redact(TextKind::Source, &text),
+                        MUTATION_RESPONSE_BYTES,
+                        TRUNCATED,
+                    ),
+                    redacted: 0,
+                }
+            }
+        }
     }
 
     pub(super) fn relative(&self, path: &Path) -> String {
         self.sandbox.display_path(path)
+    }
+
+    /// Resolves a path for the read-only tools: the workspace root plus any
+    /// configured `extra_read_roots` (`@alias/rel/path` or absolute). Sensitive
+    /// filenames are refused unless `[redaction].allow_paths` exempts them.
+    pub(super) fn resolve_read_path(&self, input: &str) -> ToolResult<ReadablePath> {
+        let unrestricted = self.sandbox.is_unrestricted();
+        let raw = Path::new(input);
+        // An absolute path may legitimately have an ancestor named `target` or
+        // `dist`; reserved names are checked relative to the owning root below.
+        if !raw.is_absolute() {
+            reject_reserved_with_mode(raw, unrestricted)?;
+        }
+        let resolved = self.sandbox.resolve_existing_readable(input)?;
+        if resolved.in_extra_read_root {
+            if let Some((_, rel)) = resolved.display_path.split_once('/') {
+                reject_reserved_with_mode(Path::new(rel), unrestricted)?;
+            }
+        } else if let Ok(rel) = resolved.path.strip_prefix(self.sandbox.root()) {
+            reject_reserved_with_mode(rel, unrestricted)?;
+        } else {
+            reject_external_reserved(&resolved.path)?;
+        }
+        if self.redactor.is_sensitive_read(raw, &resolved.path) {
+            return Err(problem(format!(
+                "refusing to read sensitive file: {}",
+                resolved.display_path
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// The root a read-only subpath belongs to: its extra read root, or the
+    /// workspace root (the walk start for paths outside both in unrestricted mode).
+    pub(super) fn owning_root<'a>(
+        &'a self,
+        resolved: &ReadablePath,
+        fallback: &'a Path,
+    ) -> &'a Path {
+        self.sandbox
+            .read_root_for(&resolved.path)
+            .map_or(fallback, |read_root| read_root.root.as_path())
     }
 
     pub(super) fn resolve_path(&self, input: &str) -> ToolResult<PathBuf> {
@@ -58,6 +140,25 @@ pub(super) fn bounded(result: ToolResult<String>) -> String {
         Err(error) => format!("[ERROR] {error}"),
     };
     truncate_utf8(&text, MUTATION_RESPONSE_BYTES, TRUNCATED)
+}
+
+/// Text read for line search: invalid UTF-8 is replaced lossily (line
+/// numbers are unaffected); binary files are reported like `read_text` does.
+pub(super) fn read_lossy(path: &Path) -> ToolResult<Option<String>> {
+    if !path.is_file() {
+        return Err(problem(format!("not a regular file: {}", path.display())));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(problem("file exceeds 8MiB safety limit; narrow the input"));
+    }
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 pub(super) fn problem(message: impl Into<String>) -> ToolError {

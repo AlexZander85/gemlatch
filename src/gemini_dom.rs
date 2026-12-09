@@ -170,7 +170,11 @@ pub struct PageProbe {
     pub ready_state: String,
     pub logged_in: bool,
     pub login_redirect: bool,
-    pub captcha_or_rate_limit: bool,
+    #[serde(default, alias = "captcha_or_rate_limit")]
+    pub captcha_required: bool,
+    #[serde(default)]
+    pub rate_limited: bool,
+    pub retry_after_sec: Option<u64>,
     pub input_ready: bool,
     pub send_enabled: bool,
     pub generating: bool,
@@ -300,7 +304,22 @@ async fn probe_page_inner(
             const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
                 .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
             const alertText = alertNodes.map(n => (n.innerText || '').toLowerCase()).join(' ');
-            const captcha = isSorryUrl || hasCaptchaFrame || alertText.includes('unusual traffic') || alertText.includes('verify you are human') || alertText.includes('too many requests') || alertText.includes('rate limit') || alertText.includes('请求过于频繁') || alertText.includes('人机验证');
+            const captcha = isSorryUrl || hasCaptchaFrame || /unusual traffic|verify (?:that )?you are human|人机验证/.test(alertText);
+            const rateLimited = /too many requests|rate[- ]limit|usage limit|reached (?:your|the) .*limit|limit for .* reached|请求过于频繁|超出.{{0,12}}(?:限额|限制)|达到.{{0,12}}(?:上限|限额)/.test(alertText);
+            let retryAfter = 0;
+            if (rateLimited) {{
+                const timing = alertText.match(/(?:try again in|retry (?:in|after)|wait|请等待|后重试)\s*(.*)/)?.[1] || alertText;
+                for (const match of timing.matchAll(/(\d+)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b|小时|分钟|分|秒)/g)) {{
+                    const unit = match[2];
+                    retryAfter += Number(match[1]) * (/^h|小时/.test(unit) ? 3600 : /^m|分/.test(unit) ? 60 : 1);
+                }}
+                if (!retryAfter) {{
+                    const clock = timing.match(/\b(\d+):(\d\d)(?::(\d\d))?\b/);
+                    if (clock) retryAfter = clock[3]
+                        ? Number(clock[1]) * 3600 + Number(clock[2]) * 60 + Number(clock[3])
+                        : Number(clock[1]) * 60 + Number(clock[2]);
+                }}
+            }}
             const input = firstVis(sel.input);
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
@@ -339,7 +358,9 @@ async fn probe_page_inner(
                 ready_state: document.readyState || '',
                 logged_in: !loginRedirect && !!input,
                 login_redirect: loginRedirect,
-                captcha_or_rate_limit: captcha,
+                captcha_required: captcha,
+                rate_limited: rateLimited,
+                retry_after_sec: rateLimited && retryAfter > 0 ? Math.min(86400, retryAfter) : null,
                 input_ready: !!input,
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,

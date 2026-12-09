@@ -1,12 +1,24 @@
 //! Complete-line batch output with a machine-readable continuation footer.
+use std::fmt::Write;
 use std::io;
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to String");
+    }
+    hex
+}
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Fragment {
     pub path: String,
     pub text: String,
+    pub sha256: String,
+    pub total: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -16,10 +28,7 @@ pub(crate) fn render(
     max_bytes: usize,
     cancel: &CancellationToken,
 ) -> io::Result<String> {
-    let totals = fragments
-        .iter()
-        .map(|f| f.text.lines().count())
-        .collect::<Vec<_>>();
+    let totals = fragments.iter().map(|f| f.total).collect::<Vec<_>>();
     let mut output = String::new();
     let mut last = vec![None; fragments.len()];
     // A checkpoint is always a complete header or source line, never partial UTF-8.
@@ -28,8 +37,8 @@ pub(crate) fn render(
     'files: for (index, fragment) in fragments.iter().enumerate() {
         let total = totals[index];
         let header = format!(
-            "=== {} [Lines {}-{} / {total}] ===\n",
-            fragment.path, fragment.start, fragment.end,
+            "=== {} [Lines {}-{} / {total}, sha256:{}] ===\n",
+            fragment.path, fragment.start, fragment.end, fragment.sha256,
         );
         if output.len().saturating_add(header.len()) > max_bytes {
             limited = true;
@@ -49,6 +58,7 @@ pub(crate) fn render(
         for (line, text) in fragment
             .text
             .lines()
+            .chain(std::iter::repeat(""))
             .enumerate()
             .take(fragment.end)
             .skip(fragment.start - 1)
@@ -119,12 +129,16 @@ mod tests {
             Fragment {
                 path: "中文.txt".into(),
                 text: "中文一行\n".repeat(100),
+                total: 100,
+                sha256: "0123456789abcdef".into(),
                 start: 2,
                 end: 99,
             },
             Fragment {
                 path: "next.txt".into(),
                 text: "next\nlast\n".into(),
+                total: 2,
+                sha256: "0123456789abcdef".into(),
                 start: 1,
                 end: 2,
             },
@@ -150,6 +164,8 @@ mod tests {
         let fragments = vec![Fragment {
             path: "long.txt".into(),
             text: "中".repeat(1000),
+            total: 1,
+            sha256: "0123456789abcdef".into(),
             start: 1,
             end: 1,
         }];

@@ -43,15 +43,23 @@ pub(super) struct HealthResponse {
     #[serde(default)]
     pub(super) tools: Option<usize>,
     pub(super) delegate: Option<bool>,
+    #[serde(default)]
+    pub(super) redaction: Option<bool>,
     pub(super) root: Option<String>,
     #[serde(default)]
     pub(super) fs_mode: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub(super) struct SubmitResponse {
     pub(super) task_id: String,
     pub(super) seq: u64,
+    #[serde(default)]
+    pub(super) report_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) root: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) isolation_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -59,6 +67,8 @@ pub(super) struct TaskEnvelope {
     pub(super) task: TaskRecord,
     pub(super) mcp_heartbeat: McpHeartbeat,
     pub(super) seq: u64,
+    #[serde(default)]
+    pub(super) delegate_report: Option<super::DelegateReport>,
     pub(super) ledger_summary: Option<String>,
 }
 
@@ -282,7 +292,8 @@ pub(super) async fn select_or_open_tab(
             && !probe.generating
             && !probe.approval_card_visible
             && !probe.login_redirect
-            && !probe.captcha_or_rate_limit
+            && !probe.captcha_required
+            && !probe.rate_limited
         {
             return Ok(((*candidate).clone(), false, false));
         }

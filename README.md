@@ -60,6 +60,8 @@ Zero browser automation — pure official Streamable HTTP MCP. Exposes **8 sandb
 ### Subagent Delegation (`--enable-delegate`)
 Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP orchestrator so Claude Code, Cursor, or Antigravity can dispatch multi-file recon/edits — and attach local images, PDFs, or docs via `gemlatch delegate --attach <FILE>` directly into Gemini Web's vision pipeline — in one command while spending `0` host tokens waiting and receiving a `<= 3 KiB` JSON report. Run `gemlatch doctor` to verify gateway, delegate mode, Chrome CDP, and Gemini Web readiness in one command. All tool calls still use official MCP; CDP never touches credentials and immediately exits with `needs_human` (code `4`) on login, CAPTCHA, or Allow/Deny cards. See [docs/delegate-guide.md](docs/delegate-guide.md).
 
+Use `gemlatch delegate --isolate --detach --task-file task.md` to dispatch from a clean checkout. Run `gemlatch wait <task_id>` for the compact report and, when changes are committed, a cherry-pick command.
+
 ## Documentation
 
 | Document | Description |
@@ -70,6 +72,15 @@ Adds `get_pending_task` and `report_task_done` plus a loopback-only Chrome CDP o
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline |
 | [examples/README.md](examples/README.md) | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and version-by-version changes |
+
+## Ecosystem
+
+| Project | Role |
+|---|---|
+| GemLatch | Single-binary MCP gateway for local coding and multimodal Gemini Web delegation. |
+| OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and GemLatch tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
+| tracejit | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
+| mergetx | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
 
 ## License
 

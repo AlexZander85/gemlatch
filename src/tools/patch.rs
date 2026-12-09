@@ -9,21 +9,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::args::{PatchEdit, RollbackLastArgs, SafePatchArgs};
 use super::helpers::{bounded, poisoned, problem, read_text, reject_reserved_with_mode};
-use super::{AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, ToolError, ToolResult};
+use super::{AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, ToolError, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
+use crate::read_output::sha256_hex;
+use crate::redact::{TextKind, introduces_placeholder};
 use crate::sandbox::SandboxPath;
+use crate::write_fence::{WriteFence, normalize_relative};
 
 impl AgentTools {
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
-        bounded(self.safe_patch_inner(args, cancel).await)
+        self.bounded_mutation_text(self.safe_patch_inner(args, cancel).await)
+            .text
     }
 
     pub(super) async fn safe_patch_inner(
         &self,
         args: SafePatchArgs,
         cancel: CancellationToken,
-    ) -> ToolResult<String> {
+    ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
+        self.check_mutation()?;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
@@ -32,13 +37,24 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let (snapshot_id, diff) = self.commit_patch(args.edits, &cancel)?;
+        let task_fence = self
+            .task_bus
+            .as_ref()
+            .map(|bus| bus.active_write_fence())
+            .transpose()?;
+        let mut fences = vec![&self.fence];
+        if let Some(fence) = &task_fence {
+            fences.push(fence);
+        }
+        let (snapshot_id, diff) = self.commit_patch(args.edits, &fences, &cancel)?;
+        let (diff, mut redacted) = self.redactor.redact_diff(&diff);
         let mut suffix = String::new();
         if let Some(preset) = &args.verify {
             let result = self.executor.execute(preset, &[], None, cancel).await;
             suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
             match result {
                 Ok(result) => {
+                    redacted += result.redacted;
                     let rendered = result.render();
                     if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_verification(
                         preset,
@@ -76,17 +92,23 @@ impl AgentTools {
             |id| format!("[SNAPSHOT] {id}\n"),
         );
         // Verification must remain visible even if a unified diff exceeds 32KiB.
+        let (suffix, hits) = self.redactor.redact_counted(TextKind::Output, &suffix);
+        redacted += hits;
         let suffix = truncate_utf8(&suffix, 20 * 1024, "\n[verification output truncated]");
         let budget = MUTATION_RESPONSE_BYTES.saturating_sub(header.len() + suffix.len());
-        Ok(format!(
-            "{header}{}{suffix}",
-            truncate_utf8(&diff, budget, "\n[diff truncated; narrow edits]")
-        ))
+        Ok(ToolText {
+            text: format!(
+                "{header}{}{suffix}",
+                truncate_utf8(&diff, budget, "\n[diff truncated; narrow edits]")
+            ),
+            redacted,
+        })
     }
 
     fn commit_patch(
         &self,
         edits: Vec<PatchEdit>,
+        fences: &[&WriteFence],
         cancel: &CancellationToken,
     ) -> ToolResult<(Option<String>, String)> {
         if edits.is_empty() {
@@ -99,6 +121,25 @@ impl AgentTools {
         for edit in edits {
             if cancel.is_cancelled() {
                 return Err(problem("patch cancelled; no files changed"));
+            }
+            if introduces_placeholder(&edit.old_str, &edit.new_str) {
+                return Err(problem(
+                    "safe_patch cannot write back redaction placeholders; no files changed",
+                ));
+            }
+            if let Some(expected) = &edit.expected_sha256 {
+                if edit.create {
+                    return Err(problem(
+                        "expected_sha256 cannot be combined with create=true",
+                    ));
+                }
+                if !(8..=64).contains(&expected.len())
+                    || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(problem(
+                        "expected_sha256 must be an 8–64 digit hexadecimal prefix",
+                    ));
+                }
             }
             if edit.create {
                 if !edit.old_str.is_empty() {
@@ -113,6 +154,7 @@ impl AgentTools {
                     ));
                 }
                 let path = self.resolve_path_for_create(&edit.path)?;
+                self.check_write_fence(&path, fences)?;
                 let relative = self.relative(&path);
                 if indices.contains_key(&path) {
                     return Err(problem(format!(
@@ -144,6 +186,7 @@ impl AgentTools {
                     self.resolve_path(&edit.path)?
                 }
             };
+            self.check_write_fence(&path, fences)?;
             let index = match indices.get(&path).copied() {
                 Some(index) => index,
                 None => {
@@ -163,6 +206,15 @@ impl AgentTools {
                 }
             };
             let file = &mut files[index];
+            if let Some(expected) = &edit.expected_sha256 {
+                let actual = sha256_hex(file.original.as_bytes());
+                if !actual.starts_with(&expected.to_ascii_lowercase()) {
+                    return Err(problem(format!(
+                        "[CONFLICT] {}: file changed since read (expected {expected}, actual {actual}); re-read before patching",
+                        file.relative
+                    )));
+                }
+            }
             let matches = file
                 .updated
                 .match_indices(&edit.old_str)
@@ -313,12 +365,28 @@ impl AgentTools {
         ))
     }
 
+    fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
+        if fences.iter().all(|fence| fence.is_empty()) {
+            return Ok(());
+        }
+        let relative = path
+            .strip_prefix(self.sandbox.root())
+            .map_err(|_| problem("safe_patch write fence requires a workspace-relative target"))?;
+        WriteFence::check_layers(&normalize_relative(relative), fences).map_err(|error| {
+            problem(format!(
+                "{}: {error}; no files changed",
+                self.relative(path)
+            ))
+        })
+    }
+
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
         bounded(self.rollback_last_inner(args).await)
     }
 
     pub(super) async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
+        self.check_mutation()?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,

@@ -9,7 +9,13 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{CaptureMode, run_with_capture};
+use crate::redact::Redactor;
 use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
+use tokio::time::{Duration, Instant};
+
+#[path = "git_diff/symbol_summary.rs"]
+mod symbol_summary;
+pub(crate) use symbol_summary::summarize_task;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +35,7 @@ pub struct GitDiffArgs {
     pub max_bytes: Option<usize>,
 }
 
-fn git(root: &Path) -> Command {
+pub(crate) fn git(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(strip_verbatim_prefix(root))
@@ -43,6 +49,11 @@ fn git(root: &Path) -> Command {
         "GIT_INDEX_FILE",
         "GIT_COMMON_DIR",
         "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
     ] {
         command.env_remove(name);
     }
@@ -53,8 +64,10 @@ pub async fn diff(
     sandbox: &SandboxPath,
     args: GitDiffArgs,
     default_bytes: usize,
+    redactor: &Redactor,
     cancel: CancellationToken,
-) -> io::Result<String> {
+) -> io::Result<(String, usize)> {
+    let deadline = Instant::now() + Duration::from_millis(crate::guard::HARD_TIMEOUT_MS);
     let max_bytes = args.max_bytes.unwrap_or(default_bytes);
     if !(1024..=16 * 1024 * 1024).contains(&max_bytes) {
         return Err(io::Error::other(
@@ -149,6 +162,9 @@ pub async fn diff(
                 .map_err(|error| io::Error::other(error.to_string()))?;
             // Also accept deleted tracked paths, validating the nearest existing parent.
             let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
+            if redactor.is_sensitive_read(path, &resolved) {
+                return Err(io::Error::other("git_diff refused a sensitive file"));
+            }
             let relative = resolved
                 .strip_prefix(sandbox.root())
                 .map_err(io::Error::other)?;
@@ -172,6 +188,9 @@ pub async fn diff(
             super::tools::reject_reserved_with_mode(path, true)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
+            if redactor.is_sensitive_read(path, &resolved) {
+                return Err(io::Error::other("git_diff refused a sensitive file"));
+            }
             let spec = if let Ok(rel) = resolved.strip_prefix(&cwd) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if rel_str.is_empty() {
@@ -246,11 +265,18 @@ pub async fn diff(
     if args.staged.unwrap_or(false) {
         command.arg("--cached");
     }
-    if let Some(base) = base {
+    if let Some(base) = &base {
         command.arg(base);
     }
-    command.arg("--").args(pathspecs);
-    let result = run_with_capture(command, 15_000, max_bytes, CaptureMode::Prefix, cancel).await?;
+    command.arg("--").args(&pathspecs);
+    let result = run_with_capture(
+        command,
+        15_000,
+        max_bytes.saturating_add(65536),
+        CaptureMode::Prefix,
+        cancel.clone(),
+    )
+    .await?;
     if result.exit_code != Some(0) || result.timed_out || result.cancelled {
         return Err(io::Error::other(format!(
             "git diff failed (exit={:?}, timed_out={}, cancelled={}): {}",
@@ -262,16 +288,43 @@ pub async fn diff(
         "[GIT DIFF] staged={} context_lines={context}\n{NOTE}",
         args.staged.unwrap_or(false)
     );
-    let mut body = result.stdout;
-    if !result.stdout_truncated && header.len() + body.len() <= max_bytes {
+    // Drop an incomplete last line before filtering a capture cut mid-token.
+    let raw = if result.stdout_truncated {
+        result.stdout.rsplit_once('\n').map_or("", |(head, _)| head)
+    } else {
+        &result.stdout
+    };
+    let visible_diff = hide_sensitive_diffs(raw, &root, redactor);
+    let (mut body, redacted) = redactor.redact_diff(&visible_diff);
+    let summary_deadline = (Instant::now() + Duration::from_secs(3)).min(deadline);
+    let summary = if body.is_empty() {
+        String::new()
+    } else {
+        symbol_summary::summarize(
+            sandbox,
+            &root,
+            args.staged.unwrap_or_default(),
+            base.as_deref(),
+            &pathspecs,
+            cancel,
+            summary_deadline,
+        )
+        .await
+    };
+    let (summary, hits) = redactor.redact_counted(crate::redact::TextKind::Source, &summary);
+    let redacted = redacted + hits;
+    let summary = symbol_summary::bound(&summary, (max_bytes / 4).min(12 * 1024));
+    if !result.stdout_truncated && header.len() + body.len() + summary.len() <= max_bytes {
         if body.is_empty() {
             body.push_str("(no tracked changes)\n");
         }
-        return Ok(format!("{header}{body}"));
+        return Ok((format!("{header}{body}{summary}"), redacted));
     }
     // Keep complete diff lines and reserve the location footer. Derive its path
     // after clipping, not from the original tail that the caller did not receive.
-    let mut end = body.len().min(max_bytes.saturating_sub(header.len()));
+    let mut end = body
+        .len()
+        .min(max_bytes.saturating_sub(header.len() + summary.len()));
     while !body.is_char_boundary(end) {
         end -= 1;
     }
@@ -286,12 +339,14 @@ pub async fn diff(
                 "path": path,
                 "last_output_diff_line": prefix.lines().count(),
                 "last_hunk": hunk,
-                "remaining_diff_bytes": result.stdout_total_bytes.saturating_sub(end as u64),
+                "remaining_diff_bytes": result.stdout_total_bytes.saturating_sub(
+                    raw.split_inclusive('\n').take(prefix.lines().count()).map(str::len).sum::<usize>() as u64
+                ),
                 "hint": "repeat git_diff with this file path and a larger max_bytes",
             })
         );
-        if header.len() + end + footer.len() <= max_bytes {
-            return Ok(format!("{header}{prefix}{footer}"));
+        if header.len() + end + summary.len() + footer.len() <= max_bytes {
+            return Ok((format!("{header}{prefix}{summary}{footer}"), redacted));
         }
         if end == 0 {
             return Err(io::Error::other(
@@ -300,6 +355,33 @@ pub async fn diff(
         }
         end = body[..end - 1].rfind('\n').map_or(0, |at| at + 1);
     }
+}
+
+fn hide_sensitive_diffs(raw: &str, root: &Path, redactor: &Redactor) -> String {
+    if !redactor.blocks_sensitive_files() {
+        return raw.to_owned();
+    }
+    let mut lines = String::with_capacity(raw.len());
+    let mut offset = 0;
+    let ends = raw
+        .match_indices("\ndiff --git ")
+        .map(|(at, _)| at + 1)
+        .chain(std::iter::once(raw.len()));
+    for end in ends {
+        let chunk = &raw[offset..end];
+        offset = end;
+        let path = truncation_location(chunk).0;
+        if redactor.is_sensitive_file(&root.join(path)) {
+            lines.push_str("[sensitive file diff omitted]");
+            lines.extend(std::iter::repeat_n(
+                '\n',
+                chunk.bytes().filter(|&b| b == b'\n').count(),
+            ));
+        } else {
+            lines.push_str(chunk);
+        }
+    }
+    lines
 }
 
 fn truncation_location(prefix: &str) -> (&str, Option<&str>) {

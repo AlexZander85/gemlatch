@@ -11,10 +11,12 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
 use crate::state::WorkspaceLedger;
 use crate::task_bus::{ReportStatus, TaskBus};
+use crate::write_fence::WriteFence;
 
 mod args;
 mod exec_delegate;
@@ -378,6 +380,10 @@ impl McpServer {
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
         let is_shell = request.name == "shell_exec";
+        let uses_json = matches!(
+            request.name.as_ref(),
+            "shell_exec" | "get_pending_task" | "report_task_done"
+        );
         let timeout_ms = if is_shell {
             // The process deadline starts after acquiring the mutation lock.
             // Reserve cleanup time without extending other tools' 20s contract.
@@ -412,7 +418,7 @@ impl McpServer {
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Ok(ToolOutput::text("[ERROR] execution was cancelled".to_owned())),
+                _ = cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
                 output = async move {
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
@@ -426,7 +432,7 @@ impl McpServer {
                         }
                         tokio::select! {
                             biased;
-                            _ = worker_cancel.cancelled() => Ok(ToolOutput::text("[ERROR] execution was cancelled".to_owned())),
+                            _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
                             output = dispatch_tool(core, request, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
@@ -435,9 +441,10 @@ impl McpServer {
         }).await;
         let tool_output = match output {
             Ok(res) => res?,
-            Err(error) => ToolOutput::text(format!(
-                "[ERROR] {error}; inspect workspace_snapshot before retrying a mutation"
-            )),
+            Err(error) => ToolOutput::failure(
+                &format!("{error}; inspect workspace_snapshot before retrying a mutation"),
+                uses_json,
+            ),
         };
         if let Some(hb) = heartbeat {
             hb.finish(!tool_output.is_error);
@@ -457,6 +464,25 @@ struct ToolOutput {
 }
 
 impl ToolOutput {
+    fn failure(message: &str, json: bool) -> Self {
+        if json {
+            Self::json(serde_json::json!({ "error": message }).to_string())
+        } else {
+            Self::text(format!("[ERROR] {message}"))
+        }
+    }
+
+    fn json(text: String) -> Self {
+        let mut output = Self::text(text);
+        output.is_error |= output
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text.text).ok())
+            .is_some_and(|value| value["error"].is_string());
+        output
+    }
+
     fn text(text: String) -> Self {
         let is_error = text.starts_with("[ERROR]");
         Self {
@@ -474,6 +500,33 @@ impl ToolOutput {
             Err(error) => Self::text(format!("[ERROR] {error}")),
         }
     }
+}
+
+/// Text tool output after redaction and before the response byte budget.
+pub(crate) struct ToolText {
+    pub text: String,
+    /// Secrets the redaction shield removed from the raw output.
+    pub redacted: usize,
+}
+
+impl From<String> for ToolText {
+    fn from(text: String) -> Self {
+        Self { text, redacted: 0 }
+    }
+}
+
+/// The redaction notice is a second content block, never a suffix appended to
+/// structured text such as a BATCH_READ_TRUNCATION footer.
+fn text_output(output: ToolText) -> ToolOutput {
+    let is_error = output.text.starts_with("[ERROR]");
+    let mut content = vec![ContentBlock::text(output.text)];
+    if output.redacted > 0 {
+        content.push(ContentBlock::text(format!(
+            "[redacted {} secret(s)]",
+            output.redacted
+        )));
+    }
+    ToolOutput { content, is_error }
 }
 
 fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
@@ -496,30 +549,34 @@ async fn dispatch_tool(
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
-        "workspace_snapshot" => ToolOutput::text(
-            core.bounded_read(
+        "workspace_snapshot" => text_output(
+            core.bounded_text(
                 core.workspace_snapshot_inner(arguments(args)?, &cancel)
                     .await,
             ),
         ),
         "code_outline" => {
-            ToolOutput::text(core.bounded_read(core.code_outline_inner(arguments(args)?, &cancel)))
+            text_output(core.bounded_text(core.code_outline_inner(arguments(args)?, &cancel)))
         }
         "code_search" => {
-            ToolOutput::text(core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)))
+            text_output(core.bounded_text(core.code_search_inner(arguments(args)?, &cancel)))
         }
         "batch_read" => {
-            ToolOutput::text(core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)))
+            text_output(core.bounded_text(core.batch_read_inner(arguments(args)?, &cancel)))
         }
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
-        "git_diff" => ToolOutput::text(core.git_diff(arguments(args)?, cancel).await),
-        "shell_exec" => ToolOutput::text(core.shell_exec(arguments(args)?, cancel).await),
-        "safe_patch" => ToolOutput::text(core.safe_patch(arguments(args)?, cancel).await),
-        "scoped_exec" => ToolOutput::text(core.scoped_exec(arguments(args)?, cancel).await),
+        "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
+        "shell_exec" => ToolOutput::json(core.shell_exec(arguments(args)?, cancel).await),
+        "safe_patch" => text_output(
+            core.bounded_mutation_text(core.safe_patch_inner(arguments(args)?, cancel).await),
+        ),
+        "scoped_exec" => text_output(
+            core.bounded_mutation_text(core.scoped_exec_inner(arguments(args)?, cancel).await),
+        ),
         "rollback_last" => ToolOutput::text(core.rollback_last(arguments(args)?).await),
-        "get_pending_task" => ToolOutput::text(core.get_pending_task(arguments(args)?)),
+        "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
         "report_task_done" => {
-            ToolOutput::text(core.report_task_done(arguments(args)?, cancel).await)
+            ToolOutput::json(core.report_task_done(arguments(args)?, cancel).await)
         }
         _ => {
             return Err(McpError::new(
@@ -542,15 +599,25 @@ impl ServerHandler for McpServer {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
         }
         let core = self.core();
+        if let Some(branch) = &core.isolation_branch {
+            instructions.push_str(&format!(
+                " [isolated workspace: {branch}; workspace paths refer to the temporary checkout]"
+            ));
+        }
         if core.is_unrestricted() {
             instructions.push_str(
                 " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
             );
         }
+        if core.redactor().is_enabled() {
+            instructions.push_str(
+                " [secret redaction enabled: detected secrets are replaced by [REDACTED...] placeholders in tool output; never write those placeholders back with safe_patch]",
+            );
+        }
         let aliases = core.read_root_aliases();
         if !aliases.is_empty() {
             instructions.push_str(&format!(
-                " [extra_read_roots (read_image only): {}]",
+                " [extra_read_roots (read-only: read_image, batch_read, code_search, workspace_snapshot; never writable): {}]",
                 aliases.join(", ")
             ));
         }
@@ -607,6 +674,11 @@ pub struct AgentTools {
     enable_delegate: bool,
     allow_read_image: bool,
     task_bus: Option<Arc<TaskBus>>,
+    redactor: Arc<Redactor>,
+    fence: WriteFence,
+    isolation_branch: Option<String>,
+    cargo_target_dir: Option<PathBuf>,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl AgentTools {
@@ -657,6 +729,9 @@ impl AgentTools {
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
         let allow_read_image = executor.allow_read_image();
+        let redactor = Arc::new(Redactor::new(executor.redaction_config(), Some(root))?);
+        let fence = executor.write_fence();
+        let ledger = ledger.with_redactor(redactor.clone());
         Ok(Self {
             sandbox,
             snapshots,
@@ -669,11 +744,18 @@ impl AgentTools {
             allow_read_image,
             task_bus: if enable_delegate {
                 Some(Arc::new(
-                    TaskBus::load(root)?.with_unrestricted(unrestricted),
+                    TaskBus::load(root)?
+                        .with_unrestricted(unrestricted)
+                        .with_redactor(redactor.clone()),
                 ))
             } else {
                 None
             },
+            redactor,
+            fence,
+            isolation_branch: None,
+            cargo_target_dir: None,
+            retired: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -683,6 +765,57 @@ impl AgentTools {
 
     pub fn mutation_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.mutation
+    }
+
+    pub fn sandbox(&self) -> &SandboxPath {
+        &self.sandbox
+    }
+
+    pub fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn check_mutation(&self) -> ToolResult<()> {
+        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(helpers::problem(
+                "workspace changed before the tool started",
+            ));
+        }
+        if let Some(branch) = &self.isolation_branch
+            && !self
+                .task_bus
+                .as_ref()
+                .is_some_and(|bus| bus.can_mutate_isolation(branch))
+        {
+            return Err(helpers::problem(
+                "isolated workspace is awaiting review or cleanup",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn with_task_bus(mut self, bus: Arc<TaskBus>) -> Self {
+        bus.set_redactor(self.redactor.clone());
+        self.task_bus = Some(bus);
+        self.enable_delegate = true;
+        self
+    }
+
+    pub fn with_global_task_store(mut self, path: PathBuf) -> ToolResult<Self> {
+        if let Some(bus) = self.task_bus.take() {
+            let bus = Arc::into_inner(bus)
+                .ok_or_else(|| std::io::Error::other("task bus already shared during startup"))?;
+            self.task_bus = Some(Arc::new(bus.with_global_storage(path)?));
+        }
+        Ok(self)
+    }
+
+    pub fn with_isolation(mut self, branch: String, cargo_target_dir: Option<PathBuf>) -> Self {
+        self.isolation_branch = Some(branch);
+        self.executor.set_cargo_target_dir(cargo_target_dir.clone());
+        self.cargo_target_dir = cargo_target_dir;
+        self
     }
 
     pub fn allow_shell_exec(&self) -> bool {
@@ -719,12 +852,55 @@ impl AgentTools {
         self.sandbox.read_root_aliases()
     }
 
+    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
+    /// `gateway_secret` (the gateway key) is erased verbatim from every
+    /// output and local ledger.
+    pub fn with_redaction(
+        mut self,
+        no_redact: bool,
+        gateway_secret: Option<&str>,
+    ) -> ToolResult<Self> {
+        let mut redactor = self.redactor.as_ref().clone();
+        if no_redact {
+            redactor = redactor.with_enabled(false);
+        }
+        if let Some(secret) = gateway_secret {
+            redactor = redactor.with_exact_secret(secret);
+        }
+        let redactor = Arc::new(redactor);
+        self.ledger
+            .lock()
+            .map_err(helpers::poisoned)?
+            .set_redactor(redactor.clone());
+        if let Some(bus) = &self.task_bus {
+            bus.set_redactor(redactor.clone());
+        }
+        self.redactor = redactor;
+        self.executor.set_redactor(self.redactor.clone());
+        Ok(self)
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    pub fn redaction_config(&self) -> crate::redact::RedactionConfig {
+        let mut config = self.executor.redaction_config().clone();
+        config.enabled = self.redactor.is_enabled();
+        config
+    }
+
+    pub fn write_fence(&self) -> &WriteFence {
+        &self.fence
+    }
+
     pub fn with_delegate(mut self, enabled: bool) -> ToolResult<Self> {
         self.enable_delegate = enabled;
         if enabled && self.task_bus.is_none() {
             self.task_bus = Some(Arc::new(
                 TaskBus::load(self.sandbox.root())?
-                    .with_unrestricted(self.sandbox.is_unrestricted()),
+                    .with_unrestricted(self.sandbox.is_unrestricted())
+                    .with_redactor(self.redactor.clone()),
             ));
         } else if !enabled {
             self.task_bus = None;

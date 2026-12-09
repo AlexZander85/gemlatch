@@ -1,22 +1,21 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
-use crate::sandbox::{
-    ReadRootSpec, SandboxError, SandboxPath, is_sensitive_filename, strip_verbatim_prefix,
-};
+use crate::redact::Redactor;
+use crate::sandbox::{ReadRootSpec, SandboxError, SandboxPath, strip_verbatim_prefix};
 
 use super::{DelegateError, DelegateErrorKind};
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct WorkspaceReadRoot {
     pub alias: String,
     pub root: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct WorkspaceInfoResponse {
     pub root: String,
     #[serde(default)]
@@ -25,6 +24,40 @@ pub struct WorkspaceInfoResponse {
     pub read_roots: Vec<WorkspaceReadRoot>,
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub redaction: crate::redact::RedactionConfig,
+    #[serde(default)]
+    pub redaction_key_file: Option<PathBuf>,
+}
+
+impl WorkspaceInfoResponse {
+    pub(super) fn redactor(&self) -> Result<crate::redact::Redactor, DelegateError> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let load = || -> Result<_, Box<dyn std::error::Error>> {
+            let mut redactor =
+                crate::redact::Redactor::new(&self.redaction, Some(Path::new(&self.root)))?;
+            if let Some(path) = &self.redaction_key_file {
+                if !fs::symlink_metadata(path)?.file_type().is_file() {
+                    return Err(std::io::Error::other("redaction key is not a regular file").into());
+                }
+                let mut key = String::new();
+                fs::File::open(path)?.take(46).read_to_string(&mut key)?;
+                let key = key.trim_end_matches(['\r', '\n']);
+                if key.len() != 43 || URL_SAFE_NO_PAD.decode(key)?.len() != 32 {
+                    return Err(std::io::Error::other("invalid gateway key format").into());
+                }
+                redactor = redactor.with_exact_secret(key);
+            }
+            Ok(redactor)
+        };
+        load().map_err(|_| {
+            DelegateError::new(
+                DelegateErrorKind::LocalError,
+                "unable to load the local gateway redaction policy",
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -53,12 +86,21 @@ pub fn resolve_and_validate_attachments(
     raw_paths: &[String],
     policy: &AttachmentPolicy,
 ) -> Result<Vec<PathBuf>, DelegateError> {
-    resolve_and_validate_attachments_with_limit(raw_paths, policy, MAX_ATTACHMENT_BYTES)
+    resolve_attachments(raw_paths, policy, &Redactor::default())
+}
+
+pub(super) fn resolve_attachments(
+    raw_paths: &[String],
+    policy: &AttachmentPolicy,
+    redactor: &Redactor,
+) -> Result<Vec<PathBuf>, DelegateError> {
+    resolve_and_validate_attachments_with_limit(raw_paths, policy, redactor, MAX_ATTACHMENT_BYTES)
 }
 
 pub(crate) fn resolve_and_validate_attachments_with_limit(
     raw_paths: &[String],
     policy: &AttachmentPolicy,
+    redactor: &Redactor,
     max_bytes: u64,
 ) -> Result<Vec<PathBuf>, DelegateError> {
     if raw_paths.is_empty() {
@@ -137,7 +179,7 @@ pub(crate) fn resolve_and_validate_attachments_with_limit(
                 }
             };
 
-            if is_sensitive_filename(Path::new(raw)) || is_sensitive_filename(&resolved.path) {
+            if redactor.is_sensitive_read(Path::new(raw), &resolved.path) {
                 return Err(DelegateError::new(
                     DelegateErrorKind::LocalError,
                     format!(
@@ -390,13 +432,24 @@ mod tests {
             assert_eq!(err.kind, DelegateErrorKind::LocalError, "bad={bad}");
         }
 
-        let err = resolve_and_validate_attachments_with_limit(&["big.bin".into()], &policy, 32)
-            .unwrap_err();
+        let err = resolve_and_validate_attachments_with_limit(
+            &["big.bin".into()],
+            &policy,
+            &Redactor::default(),
+            32,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, DelegateErrorKind::LocalError);
         assert!(err.message.contains("64 bytes"), "{}", err.message);
 
         assert!(
-            resolve_and_validate_attachments_with_limit(&["small.txt".into()], &policy, 32).is_ok()
+            resolve_and_validate_attachments_with_limit(
+                &["small.txt".into()],
+                &policy,
+                &Redactor::default(),
+                32
+            )
+            .is_ok()
         );
     }
 }

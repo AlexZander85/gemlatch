@@ -7,6 +7,8 @@ mod report;
 mod review;
 mod session;
 mod watchdog;
+mod worker;
+pub mod worktree;
 
 #[cfg(test)]
 mod tests;
@@ -17,9 +19,11 @@ pub use batch::{
     run_delegate_batch, serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
+pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use session::is_specific_gemini_chat_url;
+pub use worker::{run_delegate_worker, run_wait};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,9 +56,11 @@ pub const EXIT_WORKSPACE_CONFLICT: i32 = 11;
 pub const EXIT_CDP_UNAVAILABLE: i32 = 12;
 pub const EXIT_GATE_MISMATCH: i32 = 13;
 pub const EXIT_REVIEW_REJECTED: i32 = 14;
+pub const EXIT_RATE_LIMITED: i32 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateErrorKind {
+    RateLimited,
     LocalError,
     GatewayUnreachable,
     WorkspaceConflict,
@@ -65,6 +71,7 @@ pub enum DelegateErrorKind {
 impl DelegateErrorKind {
     pub fn exit_code(self) -> i32 {
         match self {
+            Self::RateLimited => EXIT_RATE_LIMITED,
             Self::LocalError => EXIT_LOCAL_ERROR,
             Self::GatewayUnreachable => EXIT_GATEWAY_UNREACHABLE,
             Self::WorkspaceConflict => EXIT_WORKSPACE_CONFLICT,
@@ -75,6 +82,7 @@ impl DelegateErrorKind {
 
     pub fn reason(self) -> &'static str {
         match self {
+            Self::RateLimited => "rate_limited",
             Self::LocalError => "local_error",
             Self::GatewayUnreachable => "gateway_unreachable",
             Self::WorkspaceConflict => "workspace_conflict",
@@ -89,6 +97,7 @@ impl DelegateErrorKind {
 pub struct DelegateError {
     pub kind: DelegateErrorKind,
     pub message: String,
+    pub retry_after_sec: Option<u64>,
 }
 
 impl DelegateError {
@@ -96,6 +105,7 @@ impl DelegateError {
         Self {
             kind,
             message: message.into(),
+            retry_after_sec: None,
         }
     }
 }
@@ -131,17 +141,18 @@ pub fn exit_reason_for_code(code: i32) -> &'static str {
         EXIT_CDP_UNAVAILABLE => "cdp_unavailable",
         EXIT_GATE_MISMATCH => "gate_mismatch",
         EXIT_REVIEW_REJECTED => "review_rejected",
+        EXIT_RATE_LIMITED => "rate_limited",
         _ => "local_error",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OutputFormat {
     Json,
     Markdown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DelegateOptions {
     pub prompt: String,
     pub constraints: Vec<String>,
@@ -178,6 +189,12 @@ pub struct DelegateOptions {
     pub persist_session: bool,
     pub batch_id: Option<String>,
     pub batch_index: Option<usize>,
+    pub allowed_write_globs: Vec<String>,
+    pub forbidden_paths: Vec<String>,
+    pub managed: Option<crate::runtime_state::ManagedTaskRequest>,
+    pub detach: bool,
+    #[doc(hidden)]
+    pub lease_owner: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +218,7 @@ pub fn exit_code_for_status(status: TaskStatus) -> i32 {
         TaskStatus::NeedsInput => EXIT_NEEDS_INPUT,
         TaskStatus::NeedsHuman => EXIT_NEEDS_HUMAN,
         TaskStatus::TimedOut => EXIT_TIMED_OUT,
+        TaskStatus::RateLimited => EXIT_RATE_LIMITED,
         TaskStatus::Cancelled => EXIT_CANCELLED,
         TaskStatus::CompletedUnreported => EXIT_COMPLETED_UNREPORTED,
         TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running => EXIT_LOCAL_ERROR,
@@ -422,23 +440,32 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
 }
 
 pub fn emit_error_json(err: &DelegateError) -> String {
-    serde_json::to_string(&json!({
+    let mut value = json!({
         "ok": false,
         "exit_code": err.kind.exit_code(),
         "reason": err.kind.reason(),
         "detail": err.message,
-    }))
-    .unwrap_or_else(|_| "{\"ok\":false,\"exit_code\":1,\"reason\":\"local_error\"}".into())
+    });
+    if let Some(retry) = err.retry_after_sec {
+        value["retry_after_sec"] = retry.into();
+    }
+    value.to_string()
 }
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let max_stdout_bytes = opts.max_stdout_bytes;
-    match execute_delegate_internal(opts).await {
-        Ok(report) => {
+    let result = if opts.managed.is_some() {
+        Box::pin(worker::run_managed(opts)).await
+    } else {
+        Box::pin(execute_delegate_internal(opts)).await.map(Some)
+    };
+    match result {
+        Ok(Some(report)) => {
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
+        Ok(None) => EXIT_COMPLETED,
         Err(err) => {
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {

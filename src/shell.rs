@@ -95,10 +95,34 @@ pub async fn execute_with_sandbox_limit(
     max_timeout_ms: u64,
     cancel: CancellationToken,
 ) -> io::Result<ProcessResult> {
-    let timeout_ms = validate_arguments_with_limit(command, Some(timeout_ms), max_timeout_ms)?;
+    execute_configured(
+        sandbox,
+        command,
+        subpath,
+        shell,
+        (Some(timeout_ms), max_timeout_ms),
+        cancel,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn execute_configured(
+    sandbox: &SandboxPath,
+    command: &str,
+    subpath: Option<&str>,
+    shell: Shell,
+    (timeout_ms, max_timeout_ms): (Option<u64>, u64),
+    cancel: CancellationToken,
+    cargo_target_dir: Option<&Path>,
+) -> io::Result<ProcessResult> {
+    let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
+    if let Some(path) = cargo_target_dir {
+        invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
+    }
     process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
 }
 

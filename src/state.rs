@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::guard::truncate_utf8;
+use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{SandboxError, SandboxPath};
 
 const STATE_PATH: &str = ".mcp-trash/state.json";
@@ -93,6 +95,7 @@ pub struct LedgerData {
 pub struct WorkspaceLedger {
     sandbox: SandboxPath,
     data: LedgerData,
+    redactor: Arc<Redactor>,
 }
 
 impl WorkspaceLedger {
@@ -100,6 +103,7 @@ impl WorkspaceLedger {
         let mut ledger = Self {
             sandbox: SandboxPath::new(root)?,
             data: LedgerData::default(),
+            redactor: Arc::new(Redactor::default()),
         };
         let path = ledger.storage_path()?;
         match fs::read(path) {
@@ -132,6 +136,21 @@ impl WorkspaceLedger {
 
     pub fn data(&self) -> &LedgerData {
         &self.data
+    }
+
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.set_redactor(redactor);
+        self
+    }
+
+    pub fn set_redactor(&mut self, redactor: Arc<Redactor>) {
+        self.redactor = redactor;
+        if let Ok(mut value) = serde_json::to_value(&self.data) {
+            self.redactor.redact_value(&mut value);
+            if let Ok(data) = serde_json::from_value(value) {
+                self.data = data;
+            }
+        }
     }
 
     pub fn record_edit(
@@ -179,7 +198,11 @@ impl WorkspaceLedger {
                 path: path.clone(),
                 timestamp: now(),
                 snapshot_id: snapshot_id.to_owned(),
-                diff: truncate_utf8(diff, 32768, "\n[diff truncated]"),
+                diff: truncate_utf8(
+                    &self.redactor.redact_diff(diff).0,
+                    32768,
+                    "\n[diff truncated]",
+                ),
             });
         }
         let excess = next.recent_edits.len().saturating_sub(RECENT_LIMIT);
@@ -205,7 +228,11 @@ impl WorkspaceLedger {
             summary: if passed {
                 String::new()
             } else {
-                output.chars().take(500).collect()
+                self.redactor
+                    .redact(TextKind::Output, output)
+                    .chars()
+                    .take(500)
+                    .collect()
             },
             stale: false,
         });
@@ -235,7 +262,11 @@ impl WorkspaceLedger {
                 summary: if passed {
                     String::new()
                 } else {
-                    output.chars().take(500).collect()
+                    self.redactor
+                        .redact(TextKind::Output, output)
+                        .chars()
+                        .take(500)
+                        .collect()
                 },
                 stale: false,
             },
@@ -368,7 +399,9 @@ impl WorkspaceLedger {
         fs::create_dir_all(parent)?;
         let path = self.storage_path()?;
         let mut temporary = NamedTempFile::new_in(path.parent().expect("state parent"))?;
-        temporary.write_all(&serde_json::to_vec_pretty(&next)?)?;
+        let mut value = serde_json::to_value(&next)?;
+        self.redactor.redact_value(&mut value);
+        temporary.write_all(&serde_json::to_vec_pretty(&value)?)?;
         temporary.as_file().sync_all()?;
         // Check storage again immediately before replacing it.
         if self.storage_path()? != path {

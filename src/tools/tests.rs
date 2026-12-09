@@ -587,6 +587,7 @@ mod mcp_tests {
                         old_str: String::new(),
                         new_str: "bad".into(),
                         expect: None,
+                        expected_sha256: None,
                         create: true,
                     }],
                     verify: None,

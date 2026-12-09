@@ -528,6 +528,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             persist_session: true,
             batch_id: Some(batch_id.clone()),
             batch_index: Some(idx),
+            allowed_write_globs: Vec::new(),
+            forbidden_paths: Vec::new(),
+            managed: None,
+            detach: false,
+            lease_owner: None,
         };
 
         let item_started = Instant::now();

@@ -8,6 +8,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::exec::AllowlistExecutor;
+use gemlatch::runtime_state::RuntimeState;
 use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
 use gemlatch::tools::{AgentTools, McpServer, tool_definitions_with_options};
@@ -26,7 +27,7 @@ struct WaitQuery {
     after_seq: Option<u64>,
 }
 
-fn task_bus_status(error: &TaskBusError) -> StatusCode {
+pub(super) fn task_bus_status(error: &TaskBusError) -> StatusCode {
     match error {
         TaskBusError::Conflict(_) => StatusCode::CONFLICT,
         TaskBusError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -35,7 +36,7 @@ fn task_bus_status(error: &TaskBusError) -> StatusCode {
     }
 }
 
-fn resolve_git_head(root: &Path) -> Option<String> {
+pub(super) fn resolve_git_head(root: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .current_dir(strip_verbatim_prefix(root))
         .args(["rev-parse", "--short", "HEAD"])
@@ -67,6 +68,9 @@ pub(super) struct WorkspaceManager {
     pub(super) protected_paths: Vec<PathBuf>,
     pub(super) cli_read_roots: Vec<ReadRootSpec>,
     pub(super) allow_broad_read_root: bool,
+    pub(super) no_redact: bool,
+    pub(super) runtime: Option<Arc<RuntimeState>>,
+    pub(super) redaction_key: Option<String>,
 }
 
 impl WorkspaceManager {
@@ -77,11 +81,44 @@ impl WorkspaceManager {
             .clone()
     }
 
+    pub(super) fn replace_tools(&self, tools: AgentTools) {
+        let mut slot = self.current.write().expect("workspace RwLock poisoned");
+        slot.retire();
+        *slot = Arc::new(tools);
+    }
+
+    pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
+        let tools = AgentTools::new_with_read_options(
+            root,
+            &self.allowlist_path,
+            self.unrestricted_fs,
+            self.protected_paths.clone(),
+            self.cli_read_roots.clone(),
+            self.allow_broad_read_root,
+        )?
+        .with_shell_exec(self.allow_shell_exec)
+        .with_read_image(self.allow_read_image)
+        .with_redaction(self.no_redact, self.redaction_key.as_deref())?;
+        if self.runtime.is_some()
+            && let Some(bus) = self.current_tools().task_bus()
+        {
+            Ok(tools.with_task_bus(bus))
+        } else {
+            tools.with_delegate(self.enable_delegate)
+        }
+    }
+
     pub(super) async fn switch_root(
         &self,
         new_root: &Path,
     ) -> Result<Value, (StatusCode, Json<Value>)> {
         let _switch_guard = self.switch_lock.lock().await;
+        if let Some(lease) = self.managed_lease()? {
+            return Err(super::managed::workspace_conflict(format!(
+                "workspace is leased to task {}",
+                lease.task_id
+            )));
+        }
         let current = self.current_tools();
         if let Some(bus) = current.task_bus() {
             if let Some(active_id) = bus.active_task_id() {
@@ -152,39 +189,16 @@ impl WorkspaceManager {
         }
 
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
-        let next_tools = AgentTools::new_with_read_options(
-            new_root,
-            &self.allowlist_path,
-            self.unrestricted_fs,
-            self.protected_paths.clone(),
-            self.cli_read_roots.clone(),
-            self.allow_broad_read_root,
-        )
-        .map_err(|error| {
+        let next_tools = self.build_tools(new_root).map_err(|error| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "workspace_init_failed",
-                    "message": error.to_string(),
-                })),
-            )
-        })?
-        .with_shell_exec(self.allow_shell_exec)
-        .with_read_image(self.allow_read_image)
-        .with_delegate(self.enable_delegate)
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": "delegate_init_failed",
-                    "message": error.to_string(),
-                })),
+                Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
             )
         })?;
         let new_display = strip_verbatim_prefix(next_tools.root())
             .display()
             .to_string();
-        *self.current.write().expect("workspace RwLock poisoned") = Arc::new(next_tools);
+        self.replace_tools(next_tools);
         let fs_mode = if self.unrestricted_fs {
             "unrestricted"
         } else {
@@ -201,9 +215,9 @@ impl WorkspaceManager {
 }
 
 #[derive(Clone)]
-struct LocalAppState {
-    server: McpServer,
-    manager: Arc<WorkspaceManager>,
+pub(super) struct LocalAppState {
+    pub(super) server: McpServer,
+    pub(super) manager: Arc<WorkspaceManager>,
 }
 
 pub(super) fn app(
@@ -278,6 +292,10 @@ pub(super) fn app_with_max_mcp_body(
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
                     "read_image": allow_read_image,
+                    "redaction": tools.redactor().is_enabled(),
+                    "isolation_lease": state.manager.managed_lease().ok().flatten().and_then(|lease| {
+                        lease.isolation.map(|isolation| json!({"task_id": lease.task_id, "branch": isolation.branch, "expires_at": lease.expires_at.to_rfc3339()}))
+                    }),
                     "extra_read_roots_count": tools.read_roots().len(),
                     "root": root_display,
                     "fs_mode": fs_mode,
@@ -319,6 +337,8 @@ pub(super) fn app_with_max_mcp_body(
                     "unrestricted_fs": unrestricted_fs,
                     "read_roots": read_roots,
                     "protected_paths": protected_paths,
+                    "redaction": tools.redaction_config(),
+                    "redaction_key_file": state.manager.redaction_key.as_ref().map(|_| &state.manager.key_file_path),
                 }))
             })
             .post(
@@ -339,23 +359,8 @@ pub(super) fn app_with_max_mcp_body(
         )
         .route(
             "/local/tasks",
-            post(|State(state): State<LocalAppState>, Json(mut req): Json<SubmitTaskRequest>| async move {
-                let srv = &state.server;
-                let Some(bus) = srv.task_bus() else {
-                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
-                };
-                if req.base_head.is_none() {
-                    req.base_head = resolve_git_head(&srv.root());
-                }
-                match bus.submit_task(req) {
-                    Ok(record) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "base_head": record.base_head,
-                        "seq": record.seq,
-                    }))),
-                    Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
-                }
+            post(|State(state): State<LocalAppState>, Json(req): Json<SubmitTaskRequest>| async move {
+                state.manager.submit_task(req).await.map(Json)
             })
             .get(|State(state): State<LocalAppState>| async move {
                 let srv = &state.server;
@@ -365,7 +370,7 @@ pub(super) fn app_with_max_mcp_body(
                 Ok(Json(json!({
                     "active_task_id": bus.active_task_id(),
                     "in_flight_calls": bus.in_flight_calls(),
-                    "latest": bus.latest_task(),
+                    "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),
                 })))
             }),
@@ -378,12 +383,7 @@ pub(super) fn app_with_max_mcp_body(
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 match bus.get_task(&id) {
-                    Ok(snapshot) => Ok(Json(json!({
-                        "task": snapshot.task,
-                        "mcp_heartbeat": snapshot.mcp_heartbeat,
-                        "seq": snapshot.seq,
-                        "ledger_summary": srv.ledger_summary(),
-                    }))),
+                    Ok(snapshot) => state.manager.task_response(bus.public_snapshot(snapshot), srv.ledger_summary()).map(Json),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -398,12 +398,7 @@ pub(super) fn app_with_max_mcp_body(
                 let timeout_ms = query.timeout_ms.unwrap_or(25_000).min(30_000);
                 let after_seq = query.after_seq.unwrap_or(0);
                 match bus.wait_for_change(&id, after_seq, Duration::from_millis(timeout_ms)).await {
-                    Ok(snapshot) => Ok(Json(json!({
-                        "task": snapshot.task,
-                        "mcp_heartbeat": snapshot.mcp_heartbeat,
-                        "seq": snapshot.seq,
-                        "ledger_summary": srv.ledger_summary(),
-                    }))),
+                    Ok(snapshot) => state.manager.task_response(bus.public_snapshot(snapshot), srv.ledger_summary()).map(Json),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -445,6 +440,7 @@ pub(super) fn app_with_max_mcp_body(
                 }
             }),
         )
+        .merge(super::managed::routes())
         .with_state(local_state)
         .route_layer(middleware::from_fn(local_only));
     Router::new()

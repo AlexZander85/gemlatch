@@ -241,11 +241,23 @@ fn gemini_language_check(probe: &PageProbe) -> DoctorCheck {
 }
 
 fn gemini_login_check(probe: &PageProbe) -> DoctorCheck {
-    if probe.captcha_or_rate_limit {
+    if probe.rate_limited {
+        check(
+            "gemini_login",
+            Warn,
+            "Gemini Web model limit detected",
+            Some(format!(
+                "Retry after {} seconds.",
+                probe
+                    .retry_after_sec
+                    .unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC)
+            )),
+        )
+    } else if probe.captcha_required {
         check(
             "gemini_login",
             Fail,
-            "CAPTCHA or rate-limit prompt detected",
+            "CAPTCHA prompt detected",
             Some(
                 "Complete the verification challenge in the debug Chrome window and retry.".into(),
             ),
@@ -383,6 +395,7 @@ mod tests {
             version: Some("0.5.1".into()),
             tools: Some(10),
             delegate: Some(delegate),
+            redaction: None,
             root: Some("D:\\repo".into()),
             fs_mode: Some("sandbox".into()),
         })
