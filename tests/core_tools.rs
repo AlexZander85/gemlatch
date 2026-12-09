@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gemlatch::exec::{AllowlistExecutor, ExecStatus};
@@ -114,10 +115,12 @@ fn create_patch(path: &str, new_str: &str) -> PatchEdit {
 }
 
 fn crate_fixture(temp: &Workspace, source: &[u8]) {
+    static NEXT_PACKAGE: AtomicUsize = AtomicUsize::new(0);
+    let package_name = format!("demo_{}", NEXT_PACKAGE.fetch_add(1, Ordering::Relaxed));
     fs::create_dir_all(temp.path().join("src")).unwrap();
     fs::write(
         temp.path().join("Cargo.toml"),
-        "[package]\nname='b2-verify-fixture'\nversion='0.0.0'\nedition='2024'\n[workspace]\n",
+        format!("[package]\nname='{package_name}'\nversion='0.0.0'\nedition='2024'\n[workspace]\n"),
     )
     .unwrap();
     fs::write(temp.path().join("src/lib.rs"), source).unwrap();
