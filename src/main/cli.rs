@@ -214,6 +214,12 @@ pub(super) struct DelegateArgs {
     /// Repeatable workspace-relative context file hint.
     #[arg(long = "context-file")]
     pub(super) context_files: Vec<String>,
+    /// Repeatable file to attach natively to Gemini Web via CDP.
+    #[arg(long = "attach", value_name = "FILE")]
+    pub(super) attachments: Vec<String>,
+    /// Allow attaching files outside workspace/read-roots or sensitive filenames (protected control files remain blocked).
+    #[arg(long)]
+    pub(super) attach_any: bool,
     /// Optional review feedback for --continue rework rounds.
     #[arg(long)]
     pub(super) review_feedback: Option<String>,

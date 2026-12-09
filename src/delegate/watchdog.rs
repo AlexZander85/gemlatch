@@ -7,13 +7,15 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
-    DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates,
+    DomError, DomSelectors, PageProbe, attach_files, ensure_ui_mode, ensure_web_model_candidates,
     extract_nonce_result, parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up,
     send_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
-use crate::sandbox::strip_verbatim_prefix;
+use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
+
+use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_and_validate_attachments};
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
@@ -55,6 +57,7 @@ struct DelegatePage<'a> {
     current_url: String,
     web_meta: WebSessionMeta,
     workspace_root: Option<&'a Path>,
+    validated_attachments: &'a [PathBuf],
     started: Instant,
 }
 
@@ -314,6 +317,37 @@ pub(super) async fn execute_delegate_internal(
         }
     }
 
+    let validated_attachments = if opts.attachments.is_empty() {
+        Vec::new()
+    } else {
+        let ws_info = get_json::<WorkspaceInfoResponse>(
+            opts.port,
+            "/local/workspace",
+            Duration::from_secs(3),
+        )
+        .await
+        .map_err(|err| classify_http_error(&err, "failed to fetch workspace policy"))?;
+        let policy = AttachmentPolicy {
+            workspace_root: PathBuf::from(&ws_info.root),
+            read_roots: ws_info
+                .read_roots
+                .into_iter()
+                .map(|rr| ReadRootSpec {
+                    alias: Some(rr.alias),
+                    path: PathBuf::from(rr.root),
+                })
+                .collect(),
+            protected_paths: ws_info
+                .protected_paths
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            unrestricted_fs: ws_info.unrestricted_fs,
+            attach_any: opts.attach_any,
+        };
+        resolve_and_validate_attachments(&opts.attachments, &policy)?
+    };
+
     let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
         .await
         .map_err(|err| {
@@ -411,6 +445,7 @@ pub(super) async fn execute_delegate_internal(
         current_url: target.url.clone(),
         web_meta: WebSessionMeta::default(),
         workspace_root: workspace_root.as_deref(),
+        validated_attachments: &validated_attachments,
         started,
     };
     let baseline_replies = match page.prepare_and_send(session.as_ref(), skip_mention).await {
@@ -494,6 +529,7 @@ impl DelegatePage<'_> {
             task_id,
             current_url,
             web_meta,
+            validated_attachments,
             ..
         } = self;
         let ready_timeout = resolve_ready_timeout();
@@ -641,12 +677,18 @@ impl DelegatePage<'_> {
             baseline_replies = verify.reply_count;
         }
 
+        if !validated_attachments.is_empty() {
+            attach_files(cdp, selectors, validated_attachments)
+                .await
+                .map_err(StartError::from_dom)?;
+        }
+
         let mention_to_use = if skip_mention {
             None
         } else {
             opts.mention.as_deref()
         };
-        let trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
+        let mut trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
             format!(
                 "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
             )
@@ -659,6 +701,12 @@ impl DelegatePage<'_> {
                 "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
             )
         };
+        if !validated_attachments.is_empty() {
+            trigger.push_str(&format!(
+                " Note: {} file(s) are attached directly to this message; inspect them alongside the task instructions.",
+                validated_attachments.len()
+            ));
+        }
         send_prompt(cdp, selectors, mention_to_use, &trigger)
             .await
             .map_err(|err| match err {

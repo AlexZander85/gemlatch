@@ -199,6 +199,10 @@ impl SandboxPath {
         &self.read_roots
     }
 
+    pub fn protected_paths(&self) -> &[PathBuf] {
+        &self.protected_paths
+    }
+
     pub fn read_root_aliases(&self) -> Vec<String> {
         self.read_roots
             .iter()

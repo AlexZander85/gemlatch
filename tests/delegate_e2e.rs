@@ -50,6 +50,10 @@ struct GatewayGuard {
 
 impl GatewayGuard {
     async fn spawn(enable_delegate: bool) -> Self {
+        Self::spawn_with_read_roots(enable_delegate, &[]).await
+    }
+
+    async fn spawn_with_read_roots(enable_delegate: bool, read_roots: &[String]) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -71,6 +75,9 @@ impl GatewayGuard {
             "--key-file",
             key_file.to_str().unwrap(),
         ]);
+        for rr in read_roots {
+            cmd.args(["--read-root", rr]);
+        }
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
@@ -2318,5 +2325,255 @@ async fn new_tab_ready_timeout_closes_leaked_tab_with_diagnostics() {
             .any(|line| line.contains("/json/close/TAB_NEW_LEAK")),
         "newly opened tab must be closed on startup timeout: {:?}",
         *closed_tabs.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_on_preview_timeout()
+{
+    let shots_dir = tempdir().unwrap();
+    let shot_file = shots_dir.path().join("pic.png");
+    fs::write(&shot_file, "png-bytes").unwrap();
+    let rr_arg = format!("shots={}", shots_dir.path().display());
+
+    let gw = GatewayGuard::spawn_with_read_roots(true, &[rr_arg]).await;
+    let ws_root = gw._dir.path().join("root");
+    let root_file = ws_root.join("notes.txt");
+    fs::write(&root_file, "hello").unwrap();
+    let outside_dir = tempdir().unwrap();
+    let outside_file = outside_dir.path().join("outside.txt");
+    fs::write(&outside_file, "secret").unwrap();
+
+    // 1. Outside file fails fast with exit code 1 before touching CDP or submitting a task.
+    let out_reject = run_cli(vec![
+        "delegate".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        free_port().to_string(),
+        "--prompt".into(),
+        "Inspect attached file".into(),
+        "--attach".into(),
+        outside_file.to_str().unwrap().to_owned(),
+    ])
+    .await;
+    assert_eq!(out_reject.status.code(), Some(1));
+    assert!(gw.active_task_id().await.is_none());
+
+    // Helper mock Chrome that records event ordering and optionally stalls preview readiness.
+    async fn spawn_attach_e2e_chrome(
+        gw_port: u16,
+        gw_key: String,
+        stall_preview: bool,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n]);
+                let tab = json!({
+                    "id": "TAB_ATTACH",
+                    "type": "page",
+                    "title": "Gemini",
+                    "url": "https://gemini.google.com/app",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_ATTACH")
+                });
+                let body = if req_line.contains("/json/new") {
+                    tab.to_string()
+                } else {
+                    json!([tab]).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let events_ws = events.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let events_ws = events_ws.clone();
+                let gw_key = gw_key.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut files_count = 0usize;
+                    let mut send_clicked = false;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else { continue };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "DOM.getDocument" => json!({ "root": { "nodeId": 1 } }),
+                            "DOM.querySelector" => json!({ "nodeId": 88 }),
+                            "DOM.setFileInputFiles" => {
+                                files_count = req["params"]["files"].as_array().map_or(0, Vec::len);
+                                events_ws
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("setFileInputFiles:{files_count}"));
+                                json!({})
+                            }
+                            "Input.insertText" => {
+                                let s = req["params"]["text"].as_str().unwrap_or("").to_owned();
+                                events_ws.lock().unwrap().push(format!("insertText:{s}"));
+                                if let Some((_, rest)) = s.split_once("task_id=\"")
+                                    && let Some((tid, _)) = rest.split_once('"')
+                                {
+                                    let tid = tid.to_owned();
+                                    let key = gw_key.clone();
+                                    let dummy = Mutex::new(None);
+                                    tokio::spawn(async move {
+                                        respond_to_task(
+                                            gw_port,
+                                            &key,
+                                            &tid,
+                                            MockMode::NormalMcp,
+                                            &dummy,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                json!({})
+                            }
+                            "Runtime.evaluate" => {
+                                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                                if expr.contains("btn.click()") {
+                                    send_clicked = true;
+                                }
+                                let val = if expr.contains("loginRedirect") {
+                                    json!({
+                                        "url": "https://gemini.google.com/app",
+                                        "ready_state": "complete",
+                                        "logged_in": true,
+                                        "login_redirect": false,
+                                        "captcha_or_rate_limit": false,
+                                        "input_ready": true,
+                                        "send_enabled": true,
+                                        "generating": false,
+                                        "approval_card_visible": false,
+                                        "reply_count": usize::from(send_clicked),
+                                        "last_reply_len": 0,
+                                        "last_reply_fingerprint": 0,
+                                        "last_reply_preview": "",
+                                        "ui_mode": null,
+                                        "web_model": null
+                                    })
+                                } else if expr.contains("previewSelectors") {
+                                    if files_count == 0 || stall_preview {
+                                        json!({ "preview_count": 0, "loading": false, "images_ready": true, "upload_error": "" })
+                                    } else {
+                                        json!({ "preview_count": files_count, "loading": false, "images_ready": true, "upload_error": "" })
+                                    }
+                                } else if expr.contains("r.width > 10 && r.height > 10") {
+                                    Value::Null
+                                } else {
+                                    json!(true)
+                                };
+                                json!({ "result": { "value": val } })
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({ "id": id, "result": result }).to_string();
+                        let _ = ws.send(Message::Text(resp.into())).await;
+                    }
+                });
+            }
+        });
+        (http_port, events)
+    }
+
+    // 2. Valid attachments (workspace file + @shots/pic.png) succeed and attach BEFORE insertText.
+    let (cdp_port_ok, events_ok) = spawn_attach_e2e_chrome(gw.port, gw.key.clone(), false).await;
+    let out_ok = run_cli(vec![
+        "delegate".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port_ok.to_string(),
+        "--prompt".into(),
+        "Analyze attached files".into(),
+        "--attach".into(),
+        "notes.txt".into(),
+        "--attach".into(),
+        "@shots/pic.png".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    {
+        let evs = events_ok.lock().unwrap();
+        let attach_pos = evs
+            .iter()
+            .position(|e| e == "setFileInputFiles:2")
+            .expect("expected setFileInputFiles:2");
+        let insert_pos = evs
+            .iter()
+            .position(|e| e.starts_with("insertText:"))
+            .expect("expected insertText");
+        assert!(attach_pos < insert_pos, "events={evs:?}");
+        assert!(
+            evs[insert_pos].contains("2 file(s) are attached directly"),
+            "{}",
+            evs[insert_pos]
+        );
+    }
+
+    // 3. Stalled preview readiness fails with exit code 12, cancels task, and sends zero prompts.
+    let (cdp_port_fail, events_fail) = spawn_attach_e2e_chrome(gw.port, gw.key.clone(), true).await;
+    let out_fail = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--port",
+                &gw.port.to_string(),
+                "--cdp-port",
+                &cdp_port_fail.to_string(),
+                "--prompt",
+                "Should not be sent",
+                "--attach",
+                "notes.txt",
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_ATTACH_TIMEOUT_SEC", "1")
+            .env_remove("GEMLATCH_MENTION")
+            .env_remove("GEMLATCH_UI_MODE")
+            .env_remove("GEMLATCH_WEB_MODEL")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_fail.status.code(), Some(12));
+    assert!(gw.active_task_id().await.is_none());
+    let evs_fail = events_fail.lock().unwrap();
+    assert!(
+        !evs_fail.iter().any(|e| e.starts_with("insertText:")),
+        "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
 }

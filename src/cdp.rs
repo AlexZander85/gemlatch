@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -162,11 +162,18 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CdpEvent {
+    pub method: String,
+    pub params: Value,
+}
+
 pub struct CdpClient {
     ws_url: String,
     next_id: AtomicU64,
     tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
+    events_tx: broadcast::Sender<CdpEvent>,
     closed: CancellationToken,
     _reader: tokio::task::JoinHandle<()>,
     _writer: tokio::task::JoinHandle<()>,
@@ -186,6 +193,7 @@ impl CdpClient {
         let (mut ws_sink, mut ws_source) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel::<CdpEvent>(64);
         let closed = CancellationToken::new();
 
         let writer_pending = pending.clone();
@@ -208,6 +216,7 @@ impl CdpClient {
         });
 
         let reader_pending = pending.clone();
+        let reader_events_tx = events_tx.clone();
         let reader_closed = closed.clone();
         let reader = tokio::spawn(async move {
             let read_responses = async {
@@ -223,8 +232,13 @@ impl CdpClient {
                     let Ok(val) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
-                    // Ignore unsolicited CDP events (no numeric "id").
                     let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                        if let Some(method) = val.get("method").and_then(Value::as_str) {
+                            let _ = reader_events_tx.send(CdpEvent {
+                                method: method.to_owned(),
+                                params: val.get("params").cloned().unwrap_or(Value::Null),
+                            });
+                        }
                         continue;
                     };
                     let waiter = reader_pending
@@ -255,6 +269,7 @@ impl CdpClient {
             next_id: AtomicU64::new(1),
             tx,
             pending,
+            events_tx,
             closed,
             _reader: reader,
             _writer: writer,
@@ -439,6 +454,143 @@ impl CdpClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn wait_for_event(
+        &self,
+        rx: &mut broadcast::Receiver<CdpEvent>,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(CdpError::Timeout {
+                    method: method.to_owned(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let remaining = deadline - now;
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if ev.method == method {
+                        return Ok(ev.params);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => return Err(CdpError::Closed),
+                Err(_) => {
+                    return Err(CdpError::Timeout {
+                        method: method.to_owned(),
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+            }
+        }
+    }
+
+    pub async fn click_point(&self, x: f64, y: f64) -> Result<(), CdpError> {
+        let _ = self
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "clickCount": 1,
+                }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let _ = self
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "clickCount": 1,
+                }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_intercept_file_chooser_dialog(&self, enabled: bool) -> Result<(), CdpError> {
+        let _ = self
+            .call(
+                "Page.setInterceptFileChooserDialog",
+                json!({ "enabled": enabled }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_file_input_files_by_backend_node(
+        &self,
+        backend_node_id: i64,
+        files: &[String],
+    ) -> Result<(), CdpError> {
+        let _ = self
+            .call(
+                "DOM.setFileInputFiles",
+                json!({ "backendNodeId": backend_node_id, "files": files }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_file_input_files_by_node(
+        &self,
+        node_id: i64,
+        files: &[String],
+    ) -> Result<(), CdpError> {
+        let _ = self
+            .call(
+                "DOM.setFileInputFiles",
+                json!({ "nodeId": node_id, "files": files }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn query_selector_node_id(&self, selector: &str) -> Result<Option<i64>, CdpError> {
+        let doc = self
+            .call(
+                "DOM.getDocument",
+                json!({ "depth": 0 }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let root_node_id = doc
+            .get("root")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(Value::as_i64)
+            .ok_or_else(|| CdpError::Protocol("DOM.getDocument missing root.nodeId".into()))?;
+        let queried = self
+            .call(
+                "DOM.querySelector",
+                json!({ "nodeId": root_node_id, "selector": selector }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let node_id = queried.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+        if node_id > 0 {
+            Ok(Some(node_id))
+        } else {
+            Ok(None)
+        }
     }
 }
 

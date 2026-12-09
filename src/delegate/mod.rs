@@ -1,4 +1,5 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
+pub mod attach;
 mod batch;
 mod doctor;
 mod monitor;
@@ -151,6 +152,8 @@ pub struct DelegateOptions {
     pub max_acceptance_retries: u32,
     pub template: Option<TaskTemplate>,
     pub context_files: Vec<String>,
+    pub attachments: Vec<String>,
+    pub attach_any: bool,
     pub review_feedback: Option<String>,
     pub port: u16,
     pub cdp_port: u16,

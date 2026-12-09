@@ -52,6 +52,8 @@ pub struct BatchDefaults {
     pub review_model: Option<StringOrVec>,
     pub review_timeout_sec: Option<u64>,
     pub fail_on_review_blocker: Option<bool>,
+    #[serde(default)]
+    pub attach_any: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -77,6 +79,10 @@ pub struct BatchTaskItem {
     pub cross_review: Option<bool>,
     pub fail_on_review_blocker: Option<bool>,
     pub continue_on_error: Option<bool>,
+    #[serde(default, alias = "attachments")]
+    pub attach: Vec<String>,
+    #[serde(default)]
+    pub attach_any: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -446,6 +452,23 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| default_models.clone());
         let continue_chat = item.mode.as_deref() == Some("continue");
+        let attachments: Vec<String> = item
+            .attach
+            .into_iter()
+            .map(|raw| {
+                if !raw.starts_with('@') && !Path::new(&raw).is_absolute() {
+                    let candidate = manifest_dir.join(&raw);
+                    if candidate.exists() {
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+                raw
+            })
+            .collect();
+        let attach_any = item
+            .attach_any
+            .or(manifest.defaults.attach_any)
+            .unwrap_or(false);
         let item_opts = super::DelegateOptions {
             prompt,
             constraints: item.constraint,
@@ -462,6 +485,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .unwrap_or(3),
             template: item.template,
             context_files: vec![],
+            attachments,
+            attach_any,
             review_feedback: None,
             port: cli.port,
             cdp_port: cli.cdp_port,

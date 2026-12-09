@@ -120,7 +120,8 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         DomError::Cdp(_)
         | DomError::InputNotFound
         | DomError::SendFailed
-        | DomError::ApprovalRequired { .. } => DelegateErrorKind::CdpUnavailable,
+        | DomError::ApprovalRequired { .. }
+        | DomError::AttachmentFailed(_) => DelegateErrorKind::CdpUnavailable,
     };
     DelegateError::new(kind, err.to_string())
 }

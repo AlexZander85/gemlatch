@@ -711,6 +711,10 @@ impl AgentTools {
         self.sandbox.read_roots()
     }
 
+    pub fn protected_paths(&self) -> &[PathBuf] {
+        self.sandbox.protected_paths()
+    }
+
     pub fn read_root_aliases(&self) -> Vec<String> {
         self.sandbox.read_root_aliases()
     }

@@ -1,7 +1,7 @@
 //! Gemini Web DOM adapter layer, decoupled from raw CDP transport.
 //! Supports external TOML selector overrides so UI updates need no recompilation.
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub enum DomError {
         available: Vec<String>,
         observed: Option<String>,
     },
+    #[error("failed to attach files in Gemini Web: {0}")]
+    AttachmentFailed(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +59,10 @@ pub struct DomSelectors {
     pub mode_button: Vec<String>,
     pub model_picker: Vec<String>,
     pub model_option: Vec<String>,
+    pub upload_button: Vec<String>,
+    pub upload_menu_item: Vec<String>,
+    pub file_input: Vec<String>,
+    pub attachment_preview: Vec<String>,
 }
 
 impl Default for DomSelectors {
@@ -110,6 +116,35 @@ impl Default for DomSelectors {
                 "gem-menu-item".into(),
                 "[data-test-id^=\"bard-mode-option-\"]".into(),
                 "[role=\"menuitem\"]".into(),
+            ],
+            upload_button: vec![
+                "button[aria-label*=\"Upload & tools\"]".into(),
+                "button[aria-label*=\"Upload\"]".into(),
+                "button[aria-label*=\"Add files\"]".into(),
+                "button[aria-label*=\"上传\"]".into(),
+                "button[aria-label*=\"添加文件\"]".into(),
+                "button[data-test-id=\"open-upload-menu-button\"]".into(),
+                "button[data-test-id=\"local-images-files-uploader-button\"]".into(),
+            ],
+            upload_menu_item: vec![
+                ".cdk-overlay-container gem-menu-item".into(),
+                ".cdk-overlay-container [role=\"menuitem\"]".into(),
+                "button[data-test-id=\"local-images-files-uploader-button\"]".into(),
+                "gem-menu-item".into(),
+                "[role=\"menuitem\"]".into(),
+            ],
+            file_input: vec![
+                "input[type=\"file\"][name=\"Filedata\"]".into(),
+                "images-files-uploader input[type=\"file\"]".into(),
+                "input[type=\"file\"].hidden-file-input".into(),
+                "input[type=\"file\"]".into(),
+            ],
+            attachment_preview: vec![
+                "uploader-file-preview".into(),
+                "[data-test-id*=\"file-preview\"]".into(),
+                ".file-preview-chip".into(),
+                "file-preview".into(),
+                "gem-media-attachment".into(),
             ],
         }
     }
@@ -870,6 +905,311 @@ pub async fn ensure_web_model_candidates(
     })
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AttachmentStatus {
+    #[serde(default)]
+    preview_count: usize,
+    #[serde(default)]
+    loading: bool,
+    #[serde(default)]
+    images_ready: bool,
+    #[serde(default)]
+    upload_error: String,
+}
+
+fn resolve_attach_timeout_secs() -> u64 {
+    std::env::var("GEMLATCH_ATTACH_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 120)
+}
+
+async fn locate_upload_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.upload_button).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const b of document.querySelectorAll(q)) {{
+                    if (!isVis(b)) continue;
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 10 && r.height > 10) {{
+                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                    }}
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+async fn locate_upload_menu_item_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json =
+        serde_json::to_string(&selectors.upload_menu_item).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const isLocalUpload = (el) => {{
+                if ((el.getAttribute('data-test-id') || '') === 'local-images-files-uploader-button') return true;
+                const text = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                if (text.includes('upload files') || text.includes('upload file') || text.includes('from computer') || text.includes('上传文件') || text.includes('从电脑上传')) {{
+                    return true;
+                }}
+                if (text.includes('上传') && !text.includes('drive') && !text.includes('云端硬盘') && !text.includes('more uploads') && !text.includes('github') && !text.includes('code')) {{
+                    return true;
+                }}
+                return false;
+            }};
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 20 || r.height <= 20) continue;
+                    if (isLocalUpload(el)) {{
+                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                    }}
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+async fn probe_attachment_status(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<AttachmentStatus, DomError> {
+    let preview_json =
+        serde_json::to_string(&selectors.attachment_preview).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const previewSelectors = {preview_json};
+            const scope = document.querySelector('input-area-v2, .input-area-container') || document;
+            let matched = [];
+            for (const q of previewSelectors) {{
+                const nodes = Array.from(scope.querySelectorAll(q)).filter(isVis);
+                if (nodes.length > 0) {{
+                    matched = nodes;
+                    break;
+                }}
+            }}
+            if (matched.length === 0 && scope !== document) {{
+                for (const q of previewSelectors) {{
+                    const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
+                    if (nodes.length > 0) {{
+                        matched = nodes;
+                        break;
+                    }}
+                }}
+            }}
+            const spinnerSel = 'mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading-spinner';
+            let loading = Array.from(scope.querySelectorAll(spinnerSel)).some(isVis);
+            if (!loading) {{
+                for (const node of matched) {{
+                    if (Array.from(node.querySelectorAll(spinnerSel)).some(isVis)) {{
+                        loading = true;
+                        break;
+                    }}
+                }}
+            }}
+            let images_ready = true;
+            for (const node of matched) {{
+                for (const img of node.querySelectorAll('img')) {{
+                    if (!isVis(img)) continue;
+                    if (!img.complete || img.naturalWidth <= 0) {{
+                        images_ready = false;
+                        break;
+                    }}
+                }}
+                if (!images_ready) break;
+            }}
+            let upload_error = '';
+            const quota = Array.from(document.querySelectorAll('freemium-file-upload-quota-exceeded-disclaimer')).find(isVis);
+            if (quota) {{
+                upload_error = (quota.innerText || 'file upload quota exceeded').trim();
+            }} else {{
+                const errKeywords = ['failed', 'error', 'unsupported', 'too large', "can't upload", 'cannot upload', 'limit', 'exceeded', '失败', '不支持', '过大', '上限'];
+                for (const el of document.querySelectorAll('snack-bar-container, [role="alert"]')) {{
+                    if (!isVis(el) || el.closest('model-response, message-content, user-query')) continue;
+                    const txt = (el.innerText || '').trim();
+                    const lower = txt.toLowerCase();
+                    if (errKeywords.some(kw => lower.includes(kw))) {{
+                        upload_error = txt;
+                        break;
+                    }}
+                }}
+            }}
+            return {{
+                preview_count: matched.length,
+                loading,
+                images_ready,
+                upload_error,
+            }};
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    serde_json::from_value(val)
+        .map_err(|e| DomError::AttachmentFailed(format!("invalid attachment status response: {e}")))
+}
+
+pub async fn attach_files(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    files: &[PathBuf],
+) -> Result<(), DomError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut file_strings = Vec::with_capacity(files.len());
+    for p in files {
+        let stripped = crate::sandbox::strip_verbatim_prefix(p);
+        let s = stripped.to_str().ok_or_else(|| {
+            DomError::AttachmentFailed(format!(
+                "attachment path is not valid UTF-8: {}",
+                stripped.display()
+            ))
+        })?;
+        file_strings.push(s.to_owned());
+    }
+
+    probe_unblocked_page(cdp, selectors).await?;
+    cdp.bring_to_front().await?;
+    let baseline_preview_count = probe_attachment_status(cdp, selectors).await?.preview_count;
+
+    let _ = cdp
+        .call("Page.enable", serde_json::json!({}), Duration::from_secs(3))
+        .await;
+    let _ = cdp
+        .call("DOM.enable", serde_json::json!({}), Duration::from_secs(3))
+        .await;
+
+    let mut attached = false;
+    let mut events_rx = cdp.subscribe_events();
+    let _ = cdp.set_intercept_file_chooser_dialog(true).await;
+
+    let primary_res: Result<Option<i64>, DomError> = async {
+        let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
+            return Ok(None);
+        };
+        cdp.click_point(bx, by).await?;
+        let mut chooser = cdp
+            .wait_for_event(
+                &mut events_rx,
+                "Page.fileChooserOpened",
+                Duration::from_millis(700),
+            )
+            .await
+            .ok();
+        if chooser.is_none() {
+            let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut clicked_menu = false;
+            while tokio::time::Instant::now() < menu_deadline {
+                if let Some((mx, my)) = locate_upload_menu_item_point(cdp, selectors).await? {
+                    cdp.click_point(mx, my).await?;
+                    clicked_menu = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if clicked_menu {
+                chooser = cdp
+                    .wait_for_event(
+                        &mut events_rx,
+                        "Page.fileChooserOpened",
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .ok();
+                if chooser.is_none() {
+                    let _ = cdp.press_key("Escape", "Escape", 27).await;
+                }
+            } else {
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+            }
+        }
+        Ok(chooser.and_then(|params| {
+            params
+                .get("backendNodeId")
+                .and_then(serde_json::Value::as_i64)
+        }))
+    }
+    .await;
+
+    let _ = cdp.set_intercept_file_chooser_dialog(false).await;
+
+    if let Some(backend_node_id) = primary_res? {
+        cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
+            .await
+            .map_err(|e| {
+                DomError::AttachmentFailed(format!(
+                    "DOM.setFileInputFiles (backendNodeId={backend_node_id}) failed: {e}"
+                ))
+            })?;
+        attached = true;
+    }
+
+    if !attached {
+        for sel in &selectors.file_input {
+            if let Some(node_id) = cdp.query_selector_node_id(sel).await? {
+                cdp.set_file_input_files_by_node(node_id, &file_strings)
+                    .await
+                    .map_err(|e| {
+                        DomError::AttachmentFailed(format!(
+                            "DOM.setFileInputFiles (nodeId={node_id}) failed: {e}"
+                        ))
+                    })?;
+                attached = true;
+                break;
+            }
+        }
+    }
+
+    if !attached {
+        return Err(DomError::AttachmentFailed(
+            "could not locate Gemini Web upload button, file chooser, or file input element".into(),
+        ));
+    }
+
+    let timeout_secs = resolve_attach_timeout_secs();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let expected_count = baseline_preview_count + files.len();
+
+    loop {
+        let status = probe_attachment_status(cdp, selectors).await?;
+        if !status.upload_error.is_empty() {
+            return Err(DomError::AttachmentFailed(format!(
+                "Gemini Web rejected attachment: {}",
+                status.upload_error
+            )));
+        }
+        if status.preview_count >= expected_count && !status.loading && status.images_ready {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DomError::AttachmentFailed(format!(
+                "timed out after {timeout_secs}s waiting for {} attachment preview(s) (baseline={baseline_preview_count}, observed_preview_count={}, loading={}, images_ready={})",
+                files.len(),
+                status.preview_count,
+                status.loading,
+                status.images_ready
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,5 +1297,35 @@ mod tests {
 
         let available3 = vec!["Flash".into(), "Neon".into()];
         assert_eq!(pick_matching_candidate(&candidates, &available3), None);
+    }
+
+    #[test]
+    fn selectors_toml_supports_attachment_fields_and_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.toml");
+        fs::write(&legacy, "input = ['div.custom-input']\n").unwrap();
+        let parsed_legacy = DomSelectors::load_optional(Some(&legacy)).unwrap();
+        assert_eq!(parsed_legacy.input, vec!["div.custom-input"]);
+        assert!(!parsed_legacy.upload_button.is_empty());
+        assert!(!parsed_legacy.upload_menu_item.is_empty());
+        assert!(!parsed_legacy.file_input.is_empty());
+        assert!(!parsed_legacy.attachment_preview.is_empty());
+
+        let custom = dir.path().join("custom.toml");
+        fs::write(
+            &custom,
+            r#"
+upload_button = ["button.my-upload"]
+upload_menu_item = [".my-menu-item"]
+file_input = ["input.my-file"]
+attachment_preview = [".my-preview"]
+"#,
+        )
+        .unwrap();
+        let parsed_custom = DomSelectors::load_optional(Some(&custom)).unwrap();
+        assert_eq!(parsed_custom.upload_button, vec!["button.my-upload"]);
+        assert_eq!(parsed_custom.upload_menu_item, vec![".my-menu-item"]);
+        assert_eq!(parsed_custom.file_input, vec!["input.my-file"]);
+        assert_eq!(parsed_custom.attachment_preview, vec![".my-preview"]);
     }
 }

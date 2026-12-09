@@ -298,10 +298,27 @@ pub(super) fn app_with_max_mcp_body(
                 } else {
                     "sandbox"
                 };
+                let read_roots: Vec<Value> = tools
+                    .read_roots()
+                    .iter()
+                    .map(|rr| {
+                        json!({
+                            "alias": rr.alias,
+                            "root": strip_verbatim_prefix(&rr.root).display().to_string(),
+                        })
+                    })
+                    .collect();
+                let protected_paths: Vec<String> = tools
+                    .protected_paths()
+                    .iter()
+                    .map(|p| strip_verbatim_prefix(p).display().to_string())
+                    .collect();
                 Json(json!({
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
+                    "read_roots": read_roots,
+                    "protected_paths": protected_paths,
                 }))
             })
             .post(

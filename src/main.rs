@@ -202,6 +202,8 @@ async fn main() {
                 max_acceptance_retries: args.max_acceptance_retries,
                 template: args.template,
                 context_files: args.context_files,
+                attachments: args.attachments,
+                attach_any: args.attach_any,
                 review_feedback: args.review_feedback,
                 port: args.port,
                 cdp_port: args.cdp_port,
