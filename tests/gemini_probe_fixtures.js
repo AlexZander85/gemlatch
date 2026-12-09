@@ -58,6 +58,29 @@ const wrap = child => node('div', {}, '', child);
 const heading = text => node('h2', {}, text, node('span', {}, text));
 const selectors = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]', 'button[data-test-id*="allow"]'];
 const visible = el => el.getAttribute('class') !== 'invisible';
+const inlineV2Card = (disabledAttrs = {}) => node(
+    'remy-confirmation-card-v2',
+    { class: 'collapsible draft-approval' },
+    '',
+    node(
+        'gem-banner',
+        { class: 'remy-confirmation-card-v2 variant-overlay' },
+        '',
+        node(
+            'div',
+            { class: 'button-row' },
+            '',
+            node(
+                'div',
+                { class: 'button-group' },
+                '',
+                node('gem-button', disabledAttrs, '', node('button', disabledAttrs, "Don't allow")),
+                node('gem-button', disabledAttrs, '', node('button', disabledAttrs, 'Allow once')),
+                node('gem-button', disabledAttrs, '', node('button', disabledAttrs, 'Always allow')),
+            ),
+        ),
+    ),
+);
 const fixtures = [
     ['English waiting title in a visible card', true, card(heading('Waiting for your input'))],
     ['Straight apostrophe', true, wrap(group(button('Allow once'), button("Don't allow")))],
@@ -77,6 +100,20 @@ const fixtures = [
     ['Hidden waiting title', false, card(node('h2', { class: 'invisible' }, 'Waiting for your input'))],
     ['Assistant prose about a card', false, node('message-content', {}, '',
         card(heading('Waiting for your input'), button('Allow'), button('Deny')),
+    )],
+    ['Active inline remy-confirmation-card-v2 inside message-content', true, node('message-content', {}, '',
+        inlineV2Card(),
+    )],
+    ['Expired disabled remy-confirmation-card-v2 inside message-content', false, node('message-content', {}, '',
+        inlineV2Card({ disabled: 'true', 'aria-disabled': 'true' }),
+    )],
+    ['Expired aria-disabled controls inside card', false, card(
+        heading('Waiting for your input'),
+        node('button', { 'aria-disabled': 'true' }, 'Allow once'),
+        node('button', { 'aria-disabled': 'true' }, "Don't allow"),
+    )],
+    ['Inline v2 card inside user-query ignored', false, node('user-query', {}, '',
+        inlineV2Card(),
     )],
     ['Unrelated Allow-named control', false, node('button', { 'aria-label': 'Allow notifications' })],
     ['Allow and Deny in separate regions', false, node('main', {}, '', wrap(button('Allow')), wrap(button('Deny')))],

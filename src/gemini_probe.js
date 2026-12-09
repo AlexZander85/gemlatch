@@ -1,12 +1,16 @@
 function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     const controls = 'button,[role="button"]';
-    const cards = 'dialog,mat-card,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"],[data-test-id*="tool-call-card"]';
-    const groups = 'mat-card-actions,[role="group"],[data-test-id*="actions"],.card-actions,.confirmation-actions,.approval-actions';
+    const inlineCards = 'remy-confirmation-card-v2,gem-banner.remy-confirmation-card-v2';
+    const cards = `dialog,mat-card,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"],[data-test-id*="tool-call-card"],${inlineCards}`;
+    const groups = 'mat-card-actions,[role="group"],[data-test-id*="actions"],.card-actions,.confirmation-actions,.approval-actions,.button-group,.button-row';
     const headings = 'h1,h2,h3,h4,h5,h6,[role="heading"],[data-test-id*="title"]';
     const prose = 'message-content,.model-response-text,[data-test-id="message-content"],user-query';
     const hidden = '[hidden],[aria-hidden="true"],[inert]';
+    const disabled = '[disabled],[aria-disabled="true"]';
     const broadRegion = 'html,body,main,model-response,[role="main"],[role="log"],[role="toolbar"]';
-    const visible = el => el && isVisible(el) && !el.closest(hidden) && !el.closest(prose);
+    const inInlineCard = el => !!el.closest(inlineCards) && !el.closest('user-query');
+    const visible = el => el && isVisible(el) && !el.closest(hidden) && (!el.closest(prose) || inInlineCard(el));
+    const enabledControl = el => !el.disabled && !el.closest(disabled);
     const label = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'")
         .trim().replace(/\s+/g, ' ').replace(/[.!?:。！？：]+$/u, '').toLowerCase();
     const waits = /^(?:waiting for your input|(?:正在)?等待(?:(?:你|您)(?:的)?|用户|使用者)?(?:输入|輸入|确认|確認|操作))$/u;
@@ -22,7 +26,7 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
 
     const byRegion = new Map();
     for (const control of document.querySelectorAll(controls)) {
-        if (!visible(control)) continue;
+        if (!visible(control) || !enabledControl(control)) continue;
         const labels = [control.innerText, control.getAttribute('aria-label')].map(label);
         const decision = labels.some(text => deny.test(text)) ? 2
             : labels.some(text => allow.test(text)) || approvalSelectors.some(q => control.matches(q)) ? 1 : 0;
@@ -37,8 +41,11 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     for (const [region, decisions] of byRegion) {
         if (decisions === 3 || hasWaitingTitle(region)) return true;
     }
-    return Array.from(document.querySelectorAll(cards))
-        .some(card => visible(card) && !card.matches(controls) && hasWaitingTitle(card));
+    return Array.from(document.querySelectorAll(cards)).some(card => {
+        if (!visible(card) || card.matches(controls) || !hasWaitingTitle(card)) return false;
+        const cardControls = Array.from(card.querySelectorAll(controls)).filter(visible);
+        return cardControls.length === 0 || cardControls.some(enabledControl);
+    });
 }
 
 function replyFingerprint(text) {
