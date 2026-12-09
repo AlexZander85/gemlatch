@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::local_http::{LocalHttpError, get_json, put_json};
+use crate::local_http::{LocalHttpError, get_json, put_json, request_raw};
 
 #[derive(Debug, Error)]
 pub enum CdpError {
@@ -69,6 +69,60 @@ pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<Cdp
             Ok(get_json(cdp_port, &path, timeout).await?)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn activate_tab(
+    cdp_port: u16,
+    target_id: &str,
+    timeout: Duration,
+) -> Result<(), CdpError> {
+    if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
+        return Err(CdpError::Protocol(format!(
+            "invalid target_id: {target_id}"
+        )));
+    }
+    let resp = request_raw(
+        cdp_port,
+        "GET",
+        &format!("/json/activate/{target_id}"),
+        None,
+        timeout,
+    )
+    .await?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(LocalHttpError::HttpStatus {
+            status: resp.status,
+            body: resp.body,
+        }
+        .into())
+    }
+}
+
+pub async fn close_tab(cdp_port: u16, target_id: &str, timeout: Duration) -> Result<(), CdpError> {
+    if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
+        return Err(CdpError::Protocol(format!(
+            "invalid target_id: {target_id}"
+        )));
+    }
+    let resp = request_raw(
+        cdp_port,
+        "GET",
+        &format!("/json/close/{target_id}"),
+        None,
+        timeout,
+    )
+    .await?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(LocalHttpError::HttpStatus {
+            status: resp.status,
+            body: resp.body,
+        }
+        .into())
     }
 }
 

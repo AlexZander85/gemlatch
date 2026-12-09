@@ -1,7 +1,10 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use super::session::{DelegateSession, load_session, maybe_update_session_chat_url, save_session};
+use super::session::{
+    DelegateSession, is_fresh_gemini_app_url, load_session, maybe_update_session_chat_url,
+    save_session,
+};
 use super::*;
 use crate::task_bus::TaskStatus;
 
@@ -29,6 +32,24 @@ fn specific_gemini_chat_url_detection() {
         "https://example.com/app/9f3eb000901ad530"
     ));
     assert!(!is_specific_gemini_chat_url("about:blank"));
+
+    assert!(is_fresh_gemini_app_url("https://gemini.google.com/app"));
+    assert!(is_fresh_gemini_app_url("https://gemini.google.com/app/"));
+    assert!(is_fresh_gemini_app_url(
+        "https://gemini.google.com/app?hl=en"
+    ));
+    assert!(is_fresh_gemini_app_url("https://gemini.google.com/u/0/app"));
+    assert!(is_fresh_gemini_app_url(
+        "https://gemini.google.com/u/2/app/?hl=en"
+    ));
+    assert!(!is_fresh_gemini_app_url(
+        "https://gemini.google.com/app/9f3eb000901ad530"
+    ));
+    assert!(!is_fresh_gemini_app_url(
+        "https://gemini.google.com/u/1/app/9f3eb000901ad530"
+    ));
+    assert!(!is_fresh_gemini_app_url("https://example.com/app"));
+    assert!(!is_fresh_gemini_app_url("about:blank"));
 }
 
 #[test]
@@ -190,4 +211,15 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
     let val: Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(val["batch_id"], "batch_big");
     assert_eq!(val["exit_code"], 2);
+}
+
+#[test]
+fn parses_and_clamps_ready_timeout_secs() {
+    use super::watchdog::parse_ready_timeout_secs;
+    assert_eq!(parse_ready_timeout_secs(None), 60);
+    assert_eq!(parse_ready_timeout_secs(Some("")), 60);
+    assert_eq!(parse_ready_timeout_secs(Some("invalid")), 60);
+    assert_eq!(parse_ready_timeout_secs(Some("0")), 1);
+    assert_eq!(parse_ready_timeout_secs(Some("45")), 45);
+    assert_eq!(parse_ready_timeout_secs(Some("999")), 300);
 }

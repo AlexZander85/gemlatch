@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::cdp::{CdpClient, list_targets};
+use crate::cdp::{CdpClient, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates,
     extract_nonce_result, parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up,
@@ -32,6 +32,20 @@ use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
     exit_reason_for_code,
 };
+
+const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+
+pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_READY_TIMEOUT_SEC)
+        .clamp(1, 300)
+}
+
+fn resolve_ready_timeout() -> Duration {
+    Duration::from_secs(parse_ready_timeout_secs(
+        std::env::var("GEMLATCH_READY_TIMEOUT_SEC").ok().as_deref(),
+    ))
+}
 
 struct DelegatePage<'a> {
     opts: &'a DelegateOptions,
@@ -347,30 +361,39 @@ pub(super) async fn execute_delegate_internal(
     } else {
         None
     };
-    let (target, skip_mention) = match select_or_open_tab(
+    let (target, skip_mention, opened_new_tab) = match select_or_open_tab(
         opts.cdp_port,
         &targets,
         session.as_ref(),
         opts.continue_chat,
+        &selectors,
     )
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(err) => {
             let _ = cancel_remote(opts.port, &task_id, false).await;
             return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
         }
     };
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
+        if opened_new_tab {
+            let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+        }
         let _ = cancel_remote(opts.port, &task_id, false).await;
         return Err(DelegateError::new(
             DelegateErrorKind::CdpUnavailable,
             "selected Chrome tab has no webSocketDebuggerUrl",
         ));
     };
+    // Best-effort bring tab forward so Chrome does not throttle cold-start hydration.
+    let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
     let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
         Ok(c) => c,
         Err(err) => {
+            if opened_new_tab {
+                let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+            }
             let _ = cancel_remote(opts.port, &task_id, false).await;
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
@@ -378,6 +401,7 @@ pub(super) async fn execute_delegate_internal(
             ));
         }
     };
+    let _ = tokio::time::timeout(Duration::from_secs(2), cdp.bring_to_front()).await;
 
     let mut page = DelegatePage {
         opts: &opts,
@@ -410,6 +434,9 @@ pub(super) async fn execute_delegate_internal(
             return Ok(report);
         }
         Err(StartError::Delegate(err)) => {
+            if opened_new_tab {
+                let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+            }
             let _ = cancel_remote(opts.port, &task_id, false).await;
             return Err(err);
         }
@@ -469,7 +496,11 @@ impl DelegatePage<'_> {
             web_meta,
             ..
         } = self;
-        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let ready_timeout = resolve_ready_timeout();
+        let ready_deadline = Instant::now() + ready_timeout;
+        let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
+        let mut interactive_ready_streak: u8 = 0;
+        let mut complete_without_gates_since: Option<Instant> = None;
         let mut baseline_replies = loop {
             let probe = observe_page(cdp, selectors)
                 .await
@@ -485,18 +516,57 @@ impl DelegatePage<'_> {
             if !probe.url.is_empty() {
                 current_url.clone_from(&probe.url);
             }
-            let page_loaded = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let fresh_chat_ok =
                 opts.continue_chat || (probe.reply_count == 0 && !probe.url.starts_with("about:"));
-            if probe.input_ready && page_loaded && fresh_chat_ok {
-                web_meta.ui_mode = probe.ui_mode;
-                web_meta.web_model = probe.web_model;
-                break probe.reply_count;
+            let gates_mounted =
+                (opts.continue_chat || opts.ui_mode.is_none() || probe.ui_mode.is_some())
+                    && (opts.web_model_candidates.is_empty() || probe.web_model.is_some());
+            let page_complete = probe.ready_state.is_empty() || probe.ready_state == "complete";
+            let page_interactive = probe.ready_state == "interactive";
+
+            if probe.input_ready && fresh_chat_ok {
+                if page_complete {
+                    if gates_mounted {
+                        web_meta.ui_mode = probe.ui_mode;
+                        web_meta.web_model = probe.web_model;
+                        break probe.reply_count;
+                    }
+                    let first_seen = *complete_without_gates_since.get_or_insert_with(Instant::now);
+                    if first_seen.elapsed() >= Duration::from_secs(5) {
+                        web_meta.ui_mode = probe.ui_mode;
+                        web_meta.web_model = probe.web_model;
+                        break probe.reply_count;
+                    }
+                } else if page_interactive {
+                    // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
+                    // long after Angular/Quill controls are mounted and usable.
+                    interactive_ready_streak = interactive_ready_streak.saturating_add(1);
+                    let interactive_ok = if has_gates {
+                        gates_mounted
+                    } else {
+                        interactive_ready_streak >= 2
+                    };
+                    if interactive_ok {
+                        web_meta.ui_mode = probe.ui_mode;
+                        web_meta.web_model = probe.web_model;
+                        break probe.reply_count;
+                    }
+                }
+            } else {
+                interactive_ready_streak = 0;
             }
             if Instant::now() >= ready_deadline {
                 return Err(StartError::Delegate(DelegateError::new(
                     DelegateErrorKind::CdpUnavailable,
-                    "Gemini Web input box did not become ready within 25s",
+                    format!(
+                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
+                        ready_timeout.as_secs(),
+                        probe.ready_state,
+                        probe.input_ready,
+                        probe.ui_mode,
+                        probe.web_model,
+                        probe.url
+                    ),
                 )));
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
