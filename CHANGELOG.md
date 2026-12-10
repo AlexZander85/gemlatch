@@ -1,5 +1,15 @@
 # Changelog / 更新说明
 
+## 0.6.2 (2026-12-10)
+
+### 🐛 委派链路与 Gemini Web 前端兼容修复（Issue [#7](https://github.com/DicSeek/gemlatch/issues/7)，感谢 [@divingyu](https://github.com/divingyu) 详尽实测与绕过方案反馈）
+
+- **渲染安全的只读 Nonce 定界符**：`result_delimiters` 由 `<<<GL_RESULT_{nonce}>>>` / `<<<END_GL_RESULT_{nonce}>>>` 改为纯文本标记 `[[[GL_RESULT_{nonce}]]]` / `[[[END_GL_RESULT_{nonce}]]]`，避免被 Gemini Web 渲染/过滤管线当作 HTML 标签剥离为 `<<>>` 而导致 `--template recon` / `review` 与 `--cross-review` 失败（exit `7`）。
+- **只读分支 `GEMLATCH_DONE` 兜底与正文容器优选**：`watchdog_loop` 的 `read_only` 分支新增共享 `matching_sentinel` / `finish_with_sentinel` 兜底，在显式开启 `--allow-text-sentinel` 且 `task_id` 匹配时正常收口（未开启或 `task_id` 不匹配仍 fail-closed）；同时将 `DomSelectors::default().assistant_message` 中 `message-content` / `.model-response-text` 排在 `model-response` 之前，避免 Task 模式的 `Complete` / `Gemini said` 等外层 UI 文本污染正文与末尾 `?`/`？` 判定。
+- **`--web-model` 禁用项过滤与多候选依次回退**：`list_visible_model_option_states` 与 `locate_model_option_point` 过滤 `disabled`、`aria-disabled="true"` 及禁用子按钮，点击前执行 `scrollIntoView` 并等待菜单项透明度/坐标稳定后统一发送受信任 `Input.dispatchMouseEvent`；`ensure_web_model_candidates` 按优先级依次尝试所有匹配候选并在失败后清理菜单回退下一候选，仅在观测到菜单选项后回退认可已激活的低优先级候选，`ensure_web_model` 复用同一路径。
+- **冷启动 `interactive` 与 CDP 点击超时加固**：`prepare_and_send` 在 `readyState == "interactive"` 下即使携带 `--ui-mode` / `--web-model` 门禁也要求连续 2 次探针就绪；`CdpClient::mouse_click` 与 `click_point` 的 `Input.dispatchMouseEvent` 超时放宽至 `10s`，并对非变更型 `mouseMoved` 增加瞬时超时单次重试。
+- **验证与测试覆盖**：全量 `cargo test --locked` 增至 236 项并配合 18 项 DOM 探针固件测试，在真实 Chrome CDP 9222 上完成 `--template recon --ui-mode task --web-model "Carbon,Neon,Hydrogen"` 端到端实测通过。
+
 ## 0.6.1 (2026-12-10)
 
 ### 🐛 稳定性与边界问题修复
