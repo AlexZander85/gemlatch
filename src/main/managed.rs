@@ -104,12 +104,28 @@ impl WorkspaceManager {
             if req.base_head.is_none() {
                 req.base_head = resolve_git_head(current.root());
             }
+            let runtime = req
+                .lease_owner
+                .as_ref()
+                .map(|_| self.runtime())
+                .transpose()?;
             let record = bus
                 .submit_task_at(req, current.sandbox(), None, None)
                 .map_err(map_bus)?;
-            return Ok(
-                json!({"task_id": record.task_id, "status": record.status, "seq": record.seq, "base_head": record.base_head}),
-            );
+            let mut response = json!({
+                "task_id": record.task_id,
+                "status": record.status,
+                "seq": record.seq,
+                "base_head": record.base_head,
+            });
+            if let Some(runtime) = runtime {
+                // The review report must survive removal of the leased worktree.
+                let path = runtime
+                    .full_report_path(&record.task_id)
+                    .map_err(internal)?;
+                response["report_path"] = json!(strip_verbatim_prefix(path));
+            }
+            return Ok(response);
         };
 
         let runtime = self.runtime()?;
@@ -266,7 +282,7 @@ impl WorkspaceManager {
                 status,
                 exit_code: exit_code_for_status(status),
                 exit_reason: exit_reason_for_status(status).into(),
-                summary: "Delegate worker exited and the gateway recovered its expired lease."
+                summary: "The gateway recovered the managed task lease with no active worker."
                     .into(),
                 partial_output: true,
                 ..Default::default()

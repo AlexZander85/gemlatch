@@ -115,6 +115,13 @@ impl GatewayGuard {
             .unwrap();
         health["active_task_id"].as_str().map(str::to_owned)
     }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self._dir
+            .path()
+            .join(".runtime")
+            .join(self.port.to_string())
+    }
 }
 
 impl Drop for GatewayGuard {
@@ -715,6 +722,82 @@ async fn managed_detach_wait_commits_after_review_and_keeps_original_status() {
 }
 
 #[tokio::test]
+async fn isolated_cross_review_report_survives_worktree_cleanup() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let root = isolated_repo(&gateway);
+    let (chrome, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::CrossReviewApprove,
+    )
+    .await;
+    let port = gateway.port.to_string();
+    let started = cli_json(
+        &run_cli(
+            [
+                "delegate",
+                "--port",
+                &port,
+                "--cdp-port",
+                &chrome.to_string(),
+                "--prompt",
+                "Edit the isolated fixture and review the change",
+                "--isolate",
+                "--detach",
+                "--cross-review",
+                "--allow-write",
+                "src/**",
+            ]
+            .map(str::to_owned)
+            .into(),
+        )
+        .await,
+        0,
+    );
+    let id = started["task_id"].as_str().unwrap();
+    let report = cli_json(
+        &run_cli(
+            ["wait", id, "--port", &port, "--timeout", "40"]
+                .map(str::to_owned)
+                .into(),
+        )
+        .await,
+        0,
+    );
+    assert!(!String::from_utf8_lossy(&git_in(&root, &["worktree", "list"])).contains(id));
+    assert!(!gateway.runtime_dir().join("isolation_lease.json").exists());
+
+    let review = &report["review"];
+    assert_eq!(review["verdict"], "APPROVE");
+    let review_id = review["review_task_id"].as_str().unwrap();
+    let path = review["review_report_path"].as_str().unwrap();
+    let reports_dir = fs::canonicalize(gateway.runtime_dir().join("reports")).unwrap();
+    assert_eq!(
+        fs::canonicalize(path).unwrap_or_else(|error| panic!("review report {path}: {error}")),
+        reports_dir.join(format!("{review_id}.json"))
+    );
+    let full_review: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(full_review["task_id"], review_id);
+    assert_eq!(full_review["status"], "completed");
+    assert_eq!(full_review["summary"], "Looks clean.\nVERDICT: APPROVE");
+    assert_eq!(
+        read_full_report(&report)["review"]["review_report_path"],
+        path
+    );
+}
+
+async fn wait_for_lease_release(lease_path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lease_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "gateway did not release the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
 async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     let gateway = GatewayGuard::spawn(true).await;
     let root = isolated_repo(&gateway);
@@ -747,12 +830,7 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     );
     let id = started["task_id"].as_str().unwrap();
     let pid = started["worker_pid"].as_u64().unwrap() as u32;
-    let lease_path = gateway
-        ._dir
-        .path()
-        .join(".runtime")
-        .join(&port)
-        .join("isolation_lease.json");
+    let lease_path = gateway.runtime_dir().join("isolation_lease.json");
     let preserved = cli_json(
         &run_cli(
             ["wait", id, "--port", &port, "--timeout", "1"]
@@ -763,7 +841,7 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
         5,
     );
     assert_eq!(preserved["exit_reason"], "wait_timeout");
-    let mut lease: gemlatch::runtime_state::Lease =
+    let lease: gemlatch::runtime_state::Lease =
         serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
     assert_eq!(lease.worker_pid, Some(pid));
     let isolation = lease.isolation.as_ref().unwrap();
@@ -797,11 +875,11 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     unsafe {
         assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
     }
-    lease.expires_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
-    gemlatch::runtime_state::write_json(&lease_path, &lease).unwrap();
+    wait_for_lease_release(&lease_path).await;
+    assert!(lease.expires_at > chrono::Utc::now());
     let recovered = cli_json(
         &run_cli(
-            ["wait", id, "--port", &port, "--timeout", "20"]
+            ["wait", id, "--port", &port, "--timeout", "1"]
                 .map(str::to_owned)
                 .into(),
         )
@@ -812,8 +890,39 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     let patch = fs::read_to_string(recovered["patch_path"].as_str().unwrap()).unwrap();
     assert!(patch.contains("+pub fn base() -> u8 { 7 }"), "{patch}");
     assert!(!isolation.worktree_path.exists());
-    assert!(!lease_path.exists());
     assert_eq!(git_in(&root, &["status", "--porcelain=v1", "-z"]), before);
+}
+
+#[tokio::test]
+async fn expired_managed_lease_without_worker_is_recovered() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let started = gemlatch::local_http::post_json::<Value>(
+        gateway.port,
+        "/local/tasks",
+        &json!({"prompt": "Leave the managed task unclaimed", "managed": {}}),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let id = started["task_id"].as_str().unwrap();
+    let lease_path = gateway.runtime_dir().join("isolation_lease.json");
+    let mut lease: gemlatch::runtime_state::Lease =
+        serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    assert!(lease.worker_pid.is_none());
+    assert!(!lease.orphaned());
+    lease.expires_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+    gemlatch::runtime_state::write_json(&lease_path, &lease).unwrap();
+
+    wait_for_lease_release(&lease_path).await;
+    let task = get_json::<Value>(
+        gateway.port,
+        &format!("/local/tasks/{id}"),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task["task"]["status"], "timed_out");
+    assert_eq!(task["delegate_report"]["status"], "timed_out");
 }
 
 fn read_full_report(report: &Value) -> Value {

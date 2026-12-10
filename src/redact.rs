@@ -345,7 +345,7 @@ impl Redactor {
             (&mut result.stdout, result.stdout_truncated),
             (&mut result.stderr, result.stderr_truncated),
         ] {
-            if truncated && (self.enabled || !self.exact.is_empty()) {
+            if truncated && self.enabled {
                 // A head/tail capture can omit the opening marker of a private key.
                 *text = "[output omitted: exceeded redaction capture limit]".to_owned();
             } else {
@@ -1137,6 +1137,32 @@ mod tests {
         let again = redacts(TextKind::Config, &out);
         assert_eq!(again.0, out);
         assert_eq!(again.1, 0);
+    }
+
+    #[test]
+    fn disabled_redaction_preserves_truncated_streams_and_erases_exact_secrets() {
+        let secret = "literal-value-in-test-output";
+        let stdout = format!("password=sample\n{secret}\n[... 32 bytes omitted ...]\nstdout tail");
+        let stderr = format!("stderr head\n[... 64 bytes omitted ...]\n{secret}\nstderr tail");
+        let mut result = crate::process::ProcessResult {
+            exit_code: Some(0),
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+            duration_ms: 0,
+            timed_out: false,
+            cancelled: false,
+            truncated: true,
+            stdout_truncated: true,
+            stderr_truncated: true,
+            stdout_total_bytes: 128,
+            stderr_total_bytes: 128,
+            stdout_omitted_bytes: 32,
+            stderr_omitted_bytes: 64,
+        };
+        let redactor = redactor().with_enabled(false).with_exact_secret(secret);
+        assert_eq!(redactor.filter_process(TextKind::Output, &mut result), 2);
+        assert_eq!(result.stdout, stdout.replace(secret, LITERAL_PLACEHOLDER));
+        assert_eq!(result.stderr, stderr.replace(secret, LITERAL_PLACEHOLDER));
     }
 
     #[test]

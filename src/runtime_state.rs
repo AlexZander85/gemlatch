@@ -62,7 +62,10 @@ pub struct Lease {
 
 impl Lease {
     pub fn orphaned(&self) -> bool {
-        self.expires_at <= Utc::now() && self.worker_pid.is_none_or(|pid| !process_alive(pid))
+        match self.worker_pid {
+            Some(pid) => !process_alive(pid),
+            None => self.expires_at <= Utc::now(),
+        }
     }
 }
 

@@ -243,8 +243,12 @@ try {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
-            # Accept either mode, but require tools and shell_exec to agree.
-            $expectedTools = 8 + $(if ([bool]$health.shell_exec) { 1 } else { 0 }) + $(if ([bool]$health.delegate) { 2 } else { 0 }); if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) { $ready = $true; break }
+            $readImage = $null -ne $health.PSObject.Properties['read_image'] -and [bool]$health.read_image
+            $expectedTools = 8 + [int][bool]$health.shell_exec + (2 * [int][bool]$health.delegate) + [int]$readImage
+            if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) {
+                $ready = $true
+                break
+            }
         } catch { }
         Start-Sleep -Milliseconds 100
     }

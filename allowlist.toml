@@ -13,7 +13,7 @@ enable_delegate = false
 # allow_unrestricted_fs = false
 # Opt-in read_image tool for inspecting PNG/JPEG/WebP/GIF images (off by default).
 # allow_read_image = false
-# Optional extra directories for read_image, batch_read, code_search, and workspace_snapshot.
+# Optional extra directories for read_image, batch_read, code_outline, code_search, and workspace_snapshot.
 # extra_read_roots = []
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly

@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,6 +18,7 @@ use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk}
 use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
 use crate::redact::{TextKind, text_kind_for_path};
+use crate::sandbox::ReadablePath;
 
 const DEFAULT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -249,6 +251,19 @@ impl AgentTools {
             .text
     }
 
+    fn resolve_walk_entry(&self, path: &Path, output: &mut String) -> Option<ReadablePath> {
+        match self.sandbox.resolve_existing_readable(path) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                output.push_str(&format!(
+                    "[walk warning] {}: {error}\n",
+                    self.relative(path)
+                ));
+                None
+            }
+        }
+    }
+
     pub(super) fn code_outline_inner(
         &self,
         args: CodeOutlineArgs,
@@ -302,7 +317,9 @@ impl AgentTools {
                 output.push_str("[files folded; narrow subpath or increase max_files]\n");
                 break;
             }
-            let safe_path = self.sandbox.resolve_existing_readable(entry.path())?;
+            let Some(safe_path) = self.resolve_walk_entry(entry.path(), &mut output) else {
+                continue;
+            };
             if self.redactor.is_sensitive_file(&safe_path.path) {
                 continue;
             }
@@ -423,7 +440,9 @@ impl AgentTools {
             {
                 continue;
             }
-            let safe_path = self.sandbox.resolve_existing_readable(entry.path())?;
+            let Some(safe_path) = self.resolve_walk_entry(entry.path(), &mut output) else {
+                continue;
+            };
             if self.redactor.is_sensitive_file(&safe_path.path) {
                 continue;
             }
@@ -775,4 +794,42 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
     Err(
         "only PNG, JPEG, WebP, and GIF images are supported (SVG/HTML/HEIC/BMP/text/unknown binaries are rejected)",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn walk_entry_removed_after_listing_warns_and_leaves_other_entries_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let removed = root.join("a_removed.rs");
+        fs::write(&removed, "fn removed() {}\n").unwrap();
+        fs::write(root.join("z_valid.rs"), "fn valid() {}\n").unwrap();
+        let entries = walk(tools.root(), tools.sandbox())
+            .build()
+            .skip(1)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        fs::remove_file(&removed).unwrap();
+
+        let mut output = String::new();
+        let readable = entries
+            .iter()
+            .filter_map(|entry| tools.resolve_walk_entry(entry.path(), &mut output))
+            .collect::<Vec<_>>();
+        assert_eq!(readable.len(), 1);
+        assert_eq!(readable[0].display_path, "z_valid.rs");
+        assert!(
+            output.starts_with("[walk warning] a_removed.rs: "),
+            "{output}"
+        );
+    }
 }
