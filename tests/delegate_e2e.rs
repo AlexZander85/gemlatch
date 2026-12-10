@@ -136,6 +136,8 @@ enum MockMode {
     NormalMcp,
     NormalTaskHydrogen,
     FallbackModelPro,
+    FallbackModelCarbonDisabledNeon,
+    FallbackModelAlreadyActiveHydrogen,
     RedirectToSpecificChat,
     CrossReviewApprove,
     CrossReviewBlocker,
@@ -191,7 +193,7 @@ async fn respond_to_task(
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     if let Some(nonce) = claimed["nonce"].as_str() {
         let wrap = |result: &str| {
-            format!("<<<GL_RESULT_{nonce}>>>\n{result}\n<<<END_GL_RESULT_{nonce}>>>")
+            format!("[[[GL_RESULT_{nonce}]]]\n{result}\n[[[END_GL_RESULT_{nonce}]]]")
         };
         let replies = match mode {
             MockMode::CrossReviewApprove => [wrap("Looks clean.\nVERDICT: APPROVE"), String::new()],
@@ -205,7 +207,7 @@ async fn respond_to_task(
                 NonceCase::ValidAfterRetry => [FIRST_UNWRAPPED_REPLY.into(), wrap(WRAPPED_RESULT)],
                 NonceCase::InvalidAfterRetry => [
                     FIRST_UNWRAPPED_REPLY.into(),
-                    format!("<<<GL_RESULT_{nonce}>>>\n{SECOND_UNWRAPPED_REPLY}"),
+                    format!("[[[GL_RESULT_{nonce}]]]\n{SECOND_UNWRAPPED_REPLY}"),
                 ],
                 NonceCase::CheckpointBlocked => [FIRST_UNWRAPPED_REPLY.into(), String::new()],
             },
@@ -355,6 +357,8 @@ async fn spawn_mock_chrome(
                                     MockMode::NormalMcp
                                         | MockMode::NormalTaskHydrogen
                                         | MockMode::FallbackModelPro
+                                        | MockMode::FallbackModelCarbonDisabledNeon
+                                        | MockMode::FallbackModelAlreadyActiveHydrogen
                                         | MockMode::RedirectToSpecificChat
                                         | MockMode::CrossReviewApprove
                                         | MockMode::CrossReviewBlocker
@@ -449,6 +453,15 @@ async fn spawn_mock_chrome(
                                             .unwrap_or_else(|| "Neon".into());
                                         (json!("task"), json!(cur))
                                     }
+                                    MockMode::FallbackModelCarbonDisabledNeon
+                                    | MockMode::FallbackModelAlreadyActiveHydrogen => {
+                                        let cur = selected_model
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .unwrap_or_else(|| "Hydrogen".into());
+                                        (json!("task"), json!(cur))
+                                    }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
                                     MockMode::RateLimited => (json!("task"), json!("Pro")),
                                     _ => (Value::Null, Value::Null),
@@ -508,6 +521,15 @@ async fn spawn_mock_chrome(
                             {
                                 match &mode {
                                     MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
+                                    MockMode::FallbackModelCarbonDisabledNeon => json!([
+                                        {"label": "Code & complex work 4 Carbon", "disabled": true},
+                                        {"label": "Neon", "disabled": false},
+                                        {"label": "Hydrogen", "disabled": false}
+                                    ]),
+                                    MockMode::FallbackModelAlreadyActiveHydrogen => json!([
+                                        {"label": "Code & complex work 4 Carbon", "disabled": false},
+                                        {"label": "Hydrogen", "disabled": false}
+                                    ]),
                                     MockMode::WrongModeChatNeon => json!(["Neon", "Flash"]),
                                     _ => json!(["Hydrogen", "Pro"]),
                                 }
@@ -516,6 +538,19 @@ async fn spawn_mock_chrome(
                                     && expr.contains("\"pro\"")
                                 {
                                     *selected_model.lock().unwrap() = Some("Pro".into());
+                                    json!({"x": 10.0, "y": 10.0, "w": 20.0, "h": 20.0})
+                                } else if matches!(mode, MockMode::FallbackModelCarbonDisabledNeon)
+                                    && expr.contains("\"neon\"")
+                                {
+                                    *selected_model.lock().unwrap() = Some("Neon".into());
+                                    json!({"x": 10.0, "y": 20.0, "w": 20.0, "h": 20.0})
+                                } else if matches!(
+                                    mode,
+                                    MockMode::FallbackModelAlreadyActiveHydrogen
+                                ) && (expr.contains("\"carbon\"")
+                                    || expr.contains("\"hydrogen\""))
+                                {
+                                    // Carbon is visible/enabled (upsell) but clicking it does not switch away from Hydrogen.
                                     json!({"x": 10.0, "y": 10.0, "w": 20.0, "h": 20.0})
                                 } else {
                                     Value::Null
@@ -1492,7 +1527,7 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         assert_eq!(full["partial_output"], true);
         assert_eq!(
             full["web_reply_excerpt"],
-            format!("<<<GL_RESULT_{nonce}>>>\n{SECOND_UNWRAPPED_REPLY}")
+            format!("[[[GL_RESULT_{nonce}]]]\n{SECOND_UNWRAPPED_REPLY}")
         );
         assert!(
             full["risk_points"][0]
@@ -1521,7 +1556,7 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         assert_eq!(
             prompts[1],
             format!(
-                "Please resend the same result wrapped with <<<GL_RESULT_{nonce}>>> and <<<END_GL_RESULT_{nonce}>>>."
+                "Please resend the same result wrapped with [[[GL_RESULT_{nonce}]]] and [[[END_GL_RESULT_{nonce}]]]."
             )
         );
     }
@@ -1545,6 +1580,98 @@ async fn recon_saves_partial_output_when_the_nonce_reply_still_lacks_closure() {
 #[tokio::test]
 async fn recon_preserves_raw_reply_without_follow_up_when_checkpoint_is_blocked() {
     verify_nonce_case("recon", NonceCase::CheckpointBlocked).await;
+}
+
+#[tokio::test]
+async fn recon_sentinel_fallback_honors_flag_and_task_id() {
+    let gw = GatewayGuard::spawn(true).await;
+    let matching_reply = "Findings summary.\nGEMLATCH_DONE: {\"task_id\":\"{{TASK_ID}}\",\"status\":\"completed\",\"summary\":\"Recon sentinel summary\"}\n<<>>\nComplete";
+
+    // 1. With --allow-text-sentinel and matching task_id -> exit 0, preserves summary/status.
+    let (cdp_ok, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackReply(matching_reply.into()),
+    )
+    .await;
+    let ok_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Recon sentinel test".into(),
+        "--template".into(),
+        "recon".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_ok.to_string(),
+        "--no-nudge".into(),
+        "--allow-text-sentinel".into(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_rep: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_rep["status"], "completed");
+    assert_eq!(ok_rep["summary"], "Recon sentinel summary");
+    assert!(gw.active_task_id().await.is_none());
+
+    // 2. Without --allow-text-sentinel -> fail closed, exit 7.
+    let (cdp_disabled, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackReply(matching_reply.into()),
+    )
+    .await;
+    let disabled_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Recon sentinel disabled".into(),
+        "--template".into(),
+        "recon".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_disabled.to_string(),
+        "--no-nudge".into(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    assert_eq!(disabled_out.status.code(), Some(7));
+    assert!(gw.active_task_id().await.is_none());
+
+    // 3. With --allow-text-sentinel but wrong task_id -> fail closed, exit 7.
+    let wrong_reply = "Findings summary.\nGEMLATCH_DONE: {\"task_id\":\"t_wrong_id\",\"status\":\"completed\",\"summary\":\"Wrong\"}\n<<>>\nComplete";
+    let (cdp_wrong, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackReply(wrong_reply.into()),
+    )
+    .await;
+    let wrong_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Recon sentinel wrong id".into(),
+        "--template".into(),
+        "recon".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_wrong.to_string(),
+        "--no-nudge".into(),
+        "--allow-text-sentinel".into(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    assert_eq!(wrong_out.status.code(), Some(7));
+    assert!(gw.active_task_id().await.is_none());
 }
 
 #[tokio::test]
@@ -1916,6 +2043,70 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     let fb_rep: Value = serde_json::from_slice(&fb_out.stdout).unwrap();
     assert_eq!(fb_rep["web_model"], "Pro");
     assert_eq!(fb_rep["requested_models"], json!(["Hydrogen", "Pro"]));
+
+    // 1b. Disabled Carbon skipped -> falls back cleanly to Neon, exit 0.
+    let (fb_carbon_cdp, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackModelCarbonDisabledNeon,
+    )
+    .await;
+    let fb_carbon_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "fallback disabled carbon test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        fb_carbon_cdp.to_string(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "Carbon,Neon,Hydrogen".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        fb_carbon_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fb_carbon_out.stderr)
+    );
+    let fb_carbon_rep: Value = serde_json::from_slice(&fb_carbon_out.stdout).unwrap();
+    assert_eq!(fb_carbon_rep["web_model"], "Neon");
+
+    // 1c. Unswitchable Carbon + unavailable Neon -> falls back to already-active Hydrogen, exit 0.
+    let (fb_active_cdp, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackModelAlreadyActiveHydrogen,
+    )
+    .await;
+    let fb_active_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "fallback already active hydrogen test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        fb_active_cdp.to_string(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "Carbon,Neon,Hydrogen".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        fb_active_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fb_active_out.stderr)
+    );
+    let fb_active_rep: Value = serde_json::from_slice(&fb_active_out.stdout).unwrap();
+    assert_eq!(fb_active_rep["web_model"], "Hydrogen");
 
     // 2. Cross-review APPROVE: exit 0, primary session URL NOT overwritten by review session.
     let (rev_ok_cdp, _) =
@@ -2374,6 +2565,7 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
     let ws_port = ws_listener.local_addr().unwrap().port();
     let new_tab_calls = Arc::new(Mutex::new(0usize));
     let activate_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let interactive_probes_before_send = Arc::new(Mutex::new(0usize));
 
     let new_tab_calls_http = new_tab_calls.clone();
     let activate_calls_http = activate_calls.clone();
@@ -2431,17 +2623,20 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
 
     let gw_port = gw.port;
     let gw_key = gw.key.clone();
+    let interactive_probes_srv = interactive_probes_before_send.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = ws_listener.accept().await else {
                 break;
             };
             let gw_key = gw_key.clone();
+            let interactive_probes_conn = interactive_probes_srv.clone();
             tokio::spawn(async move {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
                 let mut sent = false;
+                let mut inserted = false;
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else { continue };
                     let req: Value = serde_json::from_str(&text).unwrap();
@@ -2449,6 +2644,7 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
                     let method = req["method"].as_str().unwrap_or("");
                     let result = match method {
                         "Input.insertText" => {
+                            inserted = true;
                             let s = req["params"]["text"].as_str().unwrap_or("");
                             if let Some((_, rest)) = s.split_once("task_id=\"")
                                 && let Some((tid, _)) = rest.split_once('"')
@@ -2473,6 +2669,9 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
                         "Runtime.evaluate" => {
                             let expr = req["params"]["expression"].as_str().unwrap_or("");
                             let val = if expr.contains("login_redirect") {
+                                if !inserted {
+                                    *interactive_probes_conn.lock().unwrap() += 1;
+                                }
                                 json!({
                                     "url": "https://gemini.google.com/app",
                                     "page_lang": "en",
@@ -2551,6 +2750,11 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
             .iter()
             .any(|line| line.contains("/json/activate/TAB_FRESH_IDLE")),
         "should activate reused tab"
+    );
+    // 1 probe from select_or_open_tab + at least 2 interactive probes in prepare_and_send.
+    assert!(
+        *interactive_probes_before_send.lock().unwrap() >= 3,
+        "expected >= 2 interactive probes before sending even when gates are mounted"
     );
 }
 

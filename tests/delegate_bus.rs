@@ -576,8 +576,8 @@ fn templates_inject_standardized_instructions_into_get_pending_task() {
             let nonce = payload["nonce"].as_str().unwrap();
             assert_eq!(nonce.len(), 16);
             for delimiter in [
-                format!("<<<GL_RESULT_{nonce}>>>"),
-                format!("<<<END_GL_RESULT_{nonce}>>>"),
+                format!("[[[GL_RESULT_{nonce}]]]"),
+                format!("[[[END_GL_RESULT_{nonce}]]]"),
             ] {
                 assert!(reminder.contains(&delimiter), "{payload}");
                 assert!(

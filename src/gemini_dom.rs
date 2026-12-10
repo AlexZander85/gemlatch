@@ -87,10 +87,11 @@ impl Default for DomSelectors {
                 "button.stop-button".into(),
             ],
             assistant_message: vec![
-                "model-response".into(),
                 "message-content".into(),
-                "[data-test-id*=\"model-response\"]".into(),
+                "[data-test-id=\"message-content\"]".into(),
                 ".model-response-text".into(),
+                "model-response".into(),
+                "[data-test-id*=\"model-response\"]".into(),
             ],
             mention_option: vec![
                 "[role=\"option\"]".into(),
@@ -677,6 +678,21 @@ async fn locate_model_picker_point(
     Ok(extract_point(&val))
 }
 
+const DISABLED_OPTION_HELPER: &str = r#"const isDisabledOption = (el) => {
+    if (!el) return true;
+    if (el.disabled === true || el.hasAttribute('disabled')) return true;
+    if (el.getAttribute('aria-disabled') === 'true') return true;
+    if (el.classList && (el.classList.contains('mat-mdc-menu-item-disabled') || el.classList.contains('disabled'))) return true;
+    if (el.closest && el.closest('[hidden], [aria-hidden="true"], [inert]')) return true;
+    const inner = el.querySelector ? el.querySelector('button, [role="menuitemradio"], [role="menuitem"]') : null;
+    if (inner) {
+        if (inner.disabled === true || inner.hasAttribute('disabled')) return true;
+        if (inner.getAttribute('aria-disabled') === 'true') return true;
+        if (inner.classList && (inner.classList.contains('mat-mdc-menu-item-disabled') || inner.classList.contains('disabled'))) return true;
+    }
+    return false;
+};"#;
+
 async fn locate_model_option_point(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -690,13 +706,16 @@ async fn locate_model_option_point(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {DISABLED_OPTION_HELPER}
             const needles = {tokens_json};
             if (!needles.length) return null;
             const tokenize = (s) => (s || '').toLowerCase().split(/[^\p{{L}}\p{{N}}]+/u).filter(Boolean);
             const visOptions = [];
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
-                    if (!isVis(el)) continue;
+                    if (!isVis(el) || isDisabledOption(el)) continue;
+                    const st = getComputedStyle(el);
+                    if (st.opacity === '0' || st.pointerEvents === 'none') continue;
                     const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
                     visOptions.push({{ el, toks }});
                 }}
@@ -704,6 +723,9 @@ async fn locate_model_option_point(
             const exact = visOptions.find(({{ toks }}) => toks.length === needles.length && needles.every((n, i) => toks[i] === n));
             const matched = exact || visOptions.find(({{ toks }}) => needles.every(n => toks.includes(n)));
             if (matched) {{
+                if (typeof matched.el.scrollIntoView === 'function') {{
+                    matched.el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                }}
                 const r = matched.el.getBoundingClientRect();
                 if ({click_flag}) matched.el.click();
                 return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
@@ -763,69 +785,37 @@ pub async fn ensure_ui_mode(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOptionState {
+    pub label: String,
+    pub disabled: bool,
+}
+
 pub async fn ensure_web_model(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     expected_model: &str,
 ) -> Result<String, DomError> {
-    let initial = probe_unblocked_page(cdp, selectors).await?;
-    if web_model_matches(initial.web_model.as_deref(), expected_model) {
-        return Ok(initial
-            .web_model
-            .unwrap_or_else(|| expected_model.to_owned()));
-    }
-    cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
-            && !dom_click
-        {
-            cdp.mouse_click(px, py).await?;
-        }
-        // Poll up to 2.5s for the model dropdown option to become visible.
-        let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        let mut clicked_option = false;
-        while tokio::time::Instant::now() < opt_deadline {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if let Some((ox, oy)) =
-                locate_model_option_point(cdp, selectors, expected_model, dom_click).await?
-            {
-                if !dom_click {
-                    cdp.mouse_click(ox, oy).await?;
-                }
-                clicked_option = true;
-                break;
-            }
-        }
-        if clicked_option {
-            let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
-            while tokio::time::Instant::now() < verify_deadline {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let probe = probe_unblocked_page(cdp, selectors).await?;
-                if web_model_matches(probe.web_model.as_deref(), expected_model) {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    return Ok(probe.web_model.unwrap_or_else(|| expected_model.to_owned()));
-                }
-            }
-        }
-        cdp.press_key("Escape", "Escape", 27).await?;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-    let final_probe = probe_unblocked_page(cdp, selectors).await?;
-    Err(DomError::ModelMismatch {
-        expected: expected_model.to_owned(),
-        observed: final_probe.web_model,
-    })
+    ensure_web_model_candidates(cdp, selectors, &[expected_model.to_owned()])
+        .await
+        .map_err(|err| match err {
+            DomError::ModelCandidatesMismatch { observed, .. } => DomError::ModelMismatch {
+                expected: expected_model.to_owned(),
+                observed,
+            },
+            other => other,
+        })
 }
 
-pub async fn list_visible_model_options(
+pub async fn list_visible_model_option_states(
     cdp: &CdpClient,
     selectors: &DomSelectors,
-) -> Result<Vec<String>, DomError> {
+) -> Result<Vec<ModelOptionState>, DomError> {
     let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {DISABLED_OPTION_HELPER}
             const out = [];
             const seen = new Set();
             for (const q of {sel_json}) {{
@@ -834,7 +824,7 @@ pub async fn list_visible_model_options(
                     const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
                     if (label && !seen.has(label)) {{
                         seen.add(label);
-                        out.push(label);
+                        out.push({{ label, disabled: isDisabledOption(el) }});
                     }}
                 }}
             }}
@@ -846,23 +836,136 @@ pub async fn list_visible_model_options(
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_owned)
+                .filter_map(|v| {
+                    if let Some(s) = v.as_str() {
+                        let label = s.trim();
+                        (!label.is_empty()).then(|| ModelOptionState {
+                            label: label.to_owned(),
+                            disabled: false,
+                        })
+                    } else if let Some(obj) = v.as_object() {
+                        let label = obj.get("label")?.as_str()?.trim();
+                        if label.is_empty() {
+                            return None;
+                        }
+                        let disabled = obj
+                            .get("disabled")
+                            .and_then(|d| d.as_bool())
+                            .unwrap_or(false);
+                        Some(ModelOptionState {
+                            label: label.to_owned(),
+                            disabled,
+                        })
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default())
+}
+
+pub async fn list_visible_model_options(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Vec<String>, DomError> {
+    Ok(list_visible_model_option_states(cdp, selectors)
+        .await?
+        .into_iter()
+        .map(|opt| opt.label)
+        .collect())
+}
+
+pub fn pick_matching_candidates<'a>(
+    candidates: &'a [String],
+    available_options: &[String],
+) -> Vec<&'a str> {
+    candidates
+        .iter()
+        .filter_map(|cand| {
+            available_options
+                .iter()
+                .any(|opt| web_model_matches(Some(opt.as_str()), cand))
+                .then_some(cand.as_str())
+        })
+        .collect()
 }
 
 pub fn pick_matching_candidate<'a>(
     candidates: &'a [String],
     available_options: &[String],
 ) -> Option<&'a str> {
-    candidates.iter().find_map(|cand| {
-        available_options
-            .iter()
-            .any(|opt| web_model_matches(Some(opt.as_str()), cand))
-            .then_some(cand.as_str())
-    })
+    pick_matching_candidates(candidates, available_options)
+        .into_iter()
+        .next()
+}
+
+pub fn pick_selectable_candidates<'a>(
+    candidates: &'a [String],
+    options: &[ModelOptionState],
+) -> Vec<&'a str> {
+    let selectable: Vec<String> = options
+        .iter()
+        .filter(|opt| !opt.disabled)
+        .map(|opt| opt.label.clone())
+        .collect();
+    pick_matching_candidates(candidates, &selectable)
+}
+
+async fn open_model_picker_options(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Vec<ModelOptionState>, DomError> {
+    let existing = list_visible_model_option_states(cdp, selectors).await?;
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
+            && !dom_click
+        {
+            cdp.mouse_click(px, py).await?;
+        }
+        let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while tokio::time::Instant::now() < opt_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let states = list_visible_model_option_states(cdp, selectors).await?;
+            if !states.is_empty() {
+                return Ok(states);
+            }
+        }
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(Vec::new())
+}
+
+async fn wait_settled_model_option_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_model: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let mut prev: Option<(f64, f64)> = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((x, y)) =
+            locate_model_option_point(cdp, selectors, expected_model, false).await?
+        {
+            if let Some((px, py)) = prev
+                && (x - px).abs() <= 2.0
+                && (y - py).abs() <= 2.0
+            {
+                return Ok(Some((x, y)));
+            }
+            prev = Some((x, y));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        } else {
+            prev = None;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+    Ok(None)
 }
 
 pub async fn ensure_web_model_candidates(
@@ -878,47 +981,62 @@ pub async fn ensure_web_model_candidates(
         return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
     }
     cdp.bring_to_front().await?;
-    let mut last_available = Vec::new();
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
-            && !dom_click
-        {
-            cdp.mouse_click(px, py).await?;
-        }
-        let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        let mut available = Vec::new();
-        while tokio::time::Instant::now() < opt_deadline {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            available = list_visible_model_options(cdp, selectors).await?;
-            if !available.is_empty() {
-                break;
+    let option_states = open_model_picker_options(cdp, selectors).await?;
+    let last_available: Vec<String> = option_states.iter().map(|o| o.label.clone()).collect();
+    let matching_candidates = pick_selectable_candidates(candidates, &option_states);
+    let mut menu_open = !option_states.is_empty();
+
+    for chosen in matching_candidates {
+        let current = probe_unblocked_page(cdp, selectors).await?;
+        if web_model_matches(current.web_model.as_deref(), chosen) {
+            if menu_open {
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
+            return Ok(current.web_model.unwrap_or_else(|| chosen.to_owned()));
         }
-        if !available.is_empty() {
-            last_available = available.clone();
-        }
-        if let Some(chosen) = pick_matching_candidate(candidates, &available)
-            && let Some((ox, oy)) =
-                locate_model_option_point(cdp, selectors, chosen, dom_click).await?
-        {
-            if !dom_click {
-                cdp.mouse_click(ox, oy).await?;
-            }
-            let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
-            while tokio::time::Instant::now() < verify_deadline {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let probe = probe_unblocked_page(cdp, selectors).await?;
-                if web_model_matches(probe.web_model.as_deref(), chosen) {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+
+        for attempt in 0..2 {
+            if !menu_open {
+                let reopened = open_model_picker_options(cdp, selectors).await?;
+                menu_open = !reopened.is_empty();
+                if !menu_open {
+                    continue;
                 }
             }
+            let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+            let point =
+                wait_settled_model_option_point(cdp, selectors, chosen, opt_deadline).await?;
+            if let Some((ox, oy)) = point {
+                cdp.mouse_click(ox, oy).await?;
+                let verify_deadline = tokio::time::Instant::now()
+                    + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
+                while tokio::time::Instant::now() < verify_deadline {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let probe = probe_unblocked_page(cdp, selectors).await?;
+                    if web_model_matches(probe.web_model.as_deref(), chosen) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+                    }
+                }
+            }
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            menu_open = false;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        cdp.press_key("Escape", "Escape", 27).await?;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    if menu_open {
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
     }
     let final_probe = probe_unblocked_page(cdp, selectors).await?;
+    if !last_available.is_empty()
+        && let Some(already) = candidates
+            .iter()
+            .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
+    {
+        return Ok(final_probe.web_model.unwrap_or_else(|| already.clone()));
+    }
     Err(DomError::ModelCandidatesMismatch {
         requested: candidates.to_vec(),
         available: last_available,
@@ -1348,5 +1466,50 @@ attachment_preview = [".my-preview"]
         assert_eq!(parsed_custom.upload_menu_item, vec![".my-menu-item"]);
         assert_eq!(parsed_custom.file_input, vec!["input.my-file"]);
         assert_eq!(parsed_custom.attachment_preview, vec![".my-preview"]);
+    }
+
+    #[test]
+    fn assistant_message_prefers_message_content_and_sentinel_ignores_trailing_chrome() {
+        let selectors = DomSelectors::default();
+        let mc_idx = selectors
+            .assistant_message
+            .iter()
+            .position(|s| s == "message-content")
+            .expect("message-content selector present");
+        let mr_idx = selectors
+            .assistant_message
+            .iter()
+            .position(|s| s == "model-response")
+            .expect("model-response selector present");
+        assert!(mc_idx < mr_idx);
+
+        let reply = "Summary\nGEMLATCH_DONE: {\"task_id\":\"t_123\",\"status\":\"completed\",\"summary\":\"Recon ok\"}\n<<>>\nComplete";
+        let parsed = parse_sentinel(reply).expect("sentinel parsed despite trailing chrome");
+        assert_eq!(parsed.task_id.as_deref(), Some("t_123"));
+        assert_eq!(parsed.status, ReportStatus::Completed);
+        assert_eq!(parsed.summary, "Recon ok");
+    }
+
+    #[test]
+    fn pick_selectable_candidates_skips_disabled_and_falls_back() {
+        let candidates = vec!["Carbon".into(), "Neon".into(), "Hydrogen".into()];
+        let options = vec![
+            ModelOptionState {
+                label: "Code & complex work 4 Carbon".into(),
+                disabled: true,
+            },
+            ModelOptionState {
+                label: "Neon".into(),
+                disabled: false,
+            },
+            ModelOptionState {
+                label: "Hydrogen".into(),
+                disabled: false,
+            },
+        ];
+        assert_eq!(
+            pick_selectable_candidates(&candidates, &options),
+            vec!["Neon", "Hydrogen"]
+        );
     }
 }

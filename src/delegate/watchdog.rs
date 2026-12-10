@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
-    DomError, DomSelectors, PageProbe, attach_files, ensure_ui_mode, ensure_web_model_candidates,
-    extract_nonce_result, parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up,
-    send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomSelectors, PageProbe, SentinelDone, attach_files, ensure_ui_mode,
+    ensure_web_model_candidates, extract_nonce_result, parse_sentinel, probe_unblocked_page,
+    read_last_reply, send_follow_up, send_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
 use crate::redact::{Redactor, TextKind};
@@ -706,13 +706,12 @@ impl DelegatePage<'_> {
                     }
                 } else if page_interactive {
                     // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
-                    // long after Angular/Quill controls are mounted and usable.
+                    // long after Angular/Quill controls are mounted. Require two consecutive
+                    // responsive probes even when gates are mounted so initial hydration settles
+                    // before dispatching CDP mouse clicks.
                     interactive_ready_streak = interactive_ready_streak.saturating_add(1);
-                    let interactive_ok = if has_gates {
-                        gates_mounted
-                    } else {
-                        interactive_ready_streak >= 2
-                    };
+                    let interactive_ok =
+                        interactive_ready_streak >= 2 && (!has_gates || gates_mounted);
                     if interactive_ok {
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
@@ -1166,6 +1165,12 @@ async fn watchdog_loop(
                 )
                 .await);
             }
+            if let Some(sentinel) = matching_sentinel(&page, Some(&reply)) {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(
+                    finish_with_sentinel(&page, envelope, sentinel, Some(&reply), None).await,
+                );
+            }
             if saved_partial_reply.is_some() {
                 let warning = "Gemini Web reply still lacks a valid nonce-delimited result after one follow-up.";
                 page.refresh_chat_url(session, last_saved_url).await;
@@ -1328,6 +1333,73 @@ fn recent_activity(hb: &McpHeartbeat, window: Duration) -> bool {
     elapsed.to_std().is_ok_and(|d| d < window)
 }
 
+fn matching_sentinel(page: &DelegatePage<'_>, reply: Option<&str>) -> Option<SentinelDone> {
+    if !page.opts.allow_text_sentinel {
+        return None;
+    }
+    let sentinel = reply.and_then(parse_sentinel)?;
+    (sentinel.task_id.as_deref() == Some(page.task_id)).then_some(sentinel)
+}
+
+async fn finish_with_sentinel(
+    page: &DelegatePage<'_>,
+    envelope: Option<&TaskEnvelope>,
+    sentinel: SentinelDone,
+    reply: Option<&str>,
+    git_stat: Option<&str>,
+) -> DelegateReport {
+    let has_acceptance = !page.opts.acceptance_commands.is_empty()
+        || envelope.is_some_and(|e| !e.task.acceptance_commands.is_empty());
+    let mut risk_points = sentinel.risk_points;
+    let mut blockers = sentinel.blockers;
+    let status = if has_acceptance && sentinel.status == ReportStatus::Completed {
+        let reason = "跳过 report_task_done，服务端验收门未执行".to_owned();
+        if !risk_points.iter().any(|r| r == &reason) {
+            risk_points.push(reason.clone());
+        }
+        if !blockers.iter().any(|b| b == &reason) {
+            blockers.push(reason);
+        }
+        TaskStatus::CompletedUnreported
+    } else {
+        sentinel.status.into()
+    };
+    let git_stat = git_stat.map(str::to_owned).unwrap_or_else(|| {
+        page.workspace_root
+            .map(compute_git_diff_stat)
+            .unwrap_or_default()
+    });
+    let _ = finalize_remote(
+        page.opts.port,
+        page.task_id,
+        FinalizeRemoteInput {
+            changed_files: &sentinel.changed_files,
+            verification: sentinel.verification.as_deref(),
+            blockers: &blockers,
+            questions: &sentinel.questions,
+            ..FinalizeRemoteInput::new(status, &sentinel.summary)
+        },
+    )
+    .await;
+    assemble_and_persist_reports(
+        &page.report_context(envelope),
+        status,
+        ReportAssemblyInput {
+            summary: sentinel.summary,
+            changed_files: sentinel.changed_files,
+            verification: sentinel.verification,
+            git_stat,
+            risk_points,
+            questions: sentinel.questions,
+            blockers,
+            web_reply_excerpt: reply.map(str::to_owned),
+            action_required: None,
+            allow_compact_excerpt: false,
+        },
+    )
+    .report
+}
+
 async fn finish_with_fallback(
     page: &DelegatePage<'_>,
     envelope: Option<&TaskEnvelope>,
@@ -1338,55 +1410,9 @@ async fn finish_with_fallback(
         .workspace_root
         .map(compute_git_diff_stat)
         .unwrap_or_default();
-    if page.opts.allow_text_sentinel
-        && let Some(sentinel) = reply.as_deref().and_then(parse_sentinel)
-        && sentinel.task_id.as_deref() == Some(page.task_id)
-    {
-        let has_acceptance = !page.opts.acceptance_commands.is_empty()
-            || envelope.is_some_and(|e| !e.task.acceptance_commands.is_empty());
-        let mut risk_points = sentinel.risk_points;
-        let mut blockers = sentinel.blockers;
-        let status = if has_acceptance && sentinel.status == ReportStatus::Completed {
-            let reason = "跳过 report_task_done，服务端验收门未执行".to_owned();
-            if !risk_points.iter().any(|r| r == &reason) {
-                risk_points.push(reason.clone());
-            }
-            if !blockers.iter().any(|b| b == &reason) {
-                blockers.push(reason);
-            }
-            TaskStatus::CompletedUnreported
-        } else {
-            sentinel.status.into()
-        };
-        let _ = finalize_remote(
-            page.opts.port,
-            page.task_id,
-            FinalizeRemoteInput {
-                changed_files: &sentinel.changed_files,
-                verification: sentinel.verification.as_deref(),
-                blockers: &blockers,
-                questions: &sentinel.questions,
-                ..FinalizeRemoteInput::new(status, &sentinel.summary)
-            },
-        )
-        .await;
-        return assemble_and_persist_reports(
-            &page.report_context(envelope),
-            status,
-            ReportAssemblyInput {
-                summary: sentinel.summary,
-                changed_files: sentinel.changed_files,
-                verification: sentinel.verification,
-                git_stat,
-                risk_points,
-                questions: sentinel.questions,
-                blockers,
-                web_reply_excerpt: reply,
-                action_required: None,
-                allow_compact_excerpt: false,
-            },
-        )
-        .report;
+    if let Some(sentinel) = matching_sentinel(page, reply.as_deref()) {
+        return finish_with_sentinel(page, envelope, sentinel, reply.as_deref(), Some(&git_stat))
+            .await;
     }
 
     let looks_like_question = git_stat.trim().is_empty()

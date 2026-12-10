@@ -415,45 +415,64 @@ impl CdpClient {
         Ok(())
     }
 
-    pub async fn mouse_click(&self, x: f64, y: f64) -> Result<(), CdpError> {
+    async fn dispatch_mouse_event(
+        &self,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
         let _ = self
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseMoved",
-                    "x": x,
-                    "y": y,
-                }),
-                Duration::from_secs(5),
-            )
-            .await?;
-        let _ = self
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                }),
-                Duration::from_secs(5),
-            )
-            .await?;
-        let _ = self
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                }),
-                Duration::from_secs(5),
-            )
+            .call("Input.dispatchMouseEvent", payload, timeout)
             .await?;
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn mouse_click_with_timeout(
+        &self,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
+        let move_payload = json!({
+            "type": "mouseMoved",
+            "x": x,
+            "y": y,
+        });
+        if let Err(CdpError::Timeout { .. }) = self
+            .dispatch_mouse_event(move_payload.clone(), timeout)
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.dispatch_mouse_event(move_payload, timeout).await?;
+        }
+        self.dispatch_mouse_event(
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            }),
+            timeout,
+        )
+        .await?;
+        self.dispatch_mouse_event(
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            }),
+            timeout,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mouse_click(&self, x: f64, y: f64) -> Result<(), CdpError> {
+        self.mouse_click_with_timeout(x, y, Duration::from_secs(10))
+            .await
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
@@ -495,32 +514,29 @@ impl CdpClient {
     }
 
     pub async fn click_point(&self, x: f64, y: f64) -> Result<(), CdpError> {
-        let _ = self
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                }),
-                Duration::from_secs(5),
-            )
-            .await?;
-        let _ = self
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                }),
-                Duration::from_secs(5),
-            )
-            .await?;
+        let timeout = Duration::from_secs(10);
+        self.dispatch_mouse_event(
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            }),
+            timeout,
+        )
+        .await?;
+        self.dispatch_mouse_event(
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            }),
+            timeout,
+        )
+        .await?;
         Ok(())
     }
 

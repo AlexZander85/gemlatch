@@ -355,3 +355,50 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
     );
     assert_eq!(trace3.lock().unwrap().intercept_calls, vec![true, false]);
 }
+
+#[tokio::test]
+async fn mouse_click_retries_only_transient_mouse_moved_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events_srv = events.clone();
+    let _server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut moved_seen = 0usize;
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(text) = msg else { continue };
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            if req["method"].as_str() == Some("Input.dispatchMouseEvent") {
+                let kind = req["params"]["type"].as_str().unwrap_or("").to_owned();
+                events_srv.lock().unwrap().push(kind.clone());
+                if kind == "mouseMoved" {
+                    moved_seen += 1;
+                    if moved_seen == 1 {
+                        // Drop/delay the first mouseMoved beyond the test timeout to simulate hydration stall.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
+            }
+            let resp = json!({ "id": id, "result": {} });
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/click-retry");
+    let client = CdpClient::connect(&ws_url, Duration::from_secs(3))
+        .await
+        .unwrap();
+    client
+        .mouse_click_with_timeout(12.0, 34.0, Duration::from_millis(80))
+        .await
+        .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]
+    );
+}

@@ -128,8 +128,8 @@ impl TaskTemplate {
 
 pub(crate) fn result_delimiters(nonce: &str) -> (String, String) {
     (
-        format!("<<<GL_RESULT_{nonce}>>>"),
-        format!("<<<END_GL_RESULT_{nonce}>>>"),
+        format!("[[[GL_RESULT_{nonce}]]]"),
+        format!("[[[END_GL_RESULT_{nonce}]]]"),
     )
 }
 
@@ -1464,5 +1464,14 @@ mod tests {
         let mut abs = sample_req("abs cwd", true);
         abs.acceptance_cwd = Some(outside.display().to_string());
         assert!(unrestricted_bus.submit_task(abs).is_ok());
+    }
+
+    #[test]
+    fn result_delimiters_avoid_html_angle_brackets() {
+        let (open, close) = result_delimiters("9ca1047b3875d62e");
+        assert_eq!(open, "[[[GL_RESULT_9ca1047b3875d62e]]]");
+        assert_eq!(close, "[[[END_GL_RESULT_9ca1047b3875d62e]]]");
+        assert!(!open.contains('<') && !open.contains('>'));
+        assert!(!close.contains('<') && !close.contains('>'));
     }
 }
