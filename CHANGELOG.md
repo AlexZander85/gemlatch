@@ -1,5 +1,15 @@
 # Changelog / 更新说明
 
+## 0.6.1 (2026-12-10)
+
+### 🐛 稳定性与边界问题修复
+
+- **隔离工作树跨审查报告持久化**：修复 delegate --isolate --cross-review 时二审完整报告落盘在临时 worktree 中、清理后 eview_report_path 失效的问题；受管租约下的 cross-review 子任务现统一将完整报告持久化到 .runtime/<port>/reports/<task_id>.json。
+- **崩溃后台 Worker 立即回收租约**：Lease::orphaned() 在已登记 worker_pid 退出后立即返回 	rue，在下一个监控周期内释放工作区锁，无需干等整段租约超时；未登记 worker_pid 的租约继续按 expires_at 过期回收。
+- **--no-redact 保留超长截断输出**：调整 Redactor::filter_process，关闭脱敏时不再因网关精确密钥存在而整体省略超长截断流，保留截断内容并继续擦除精确网关密钥。
+- **目录遍历单文件容错**：code_outline 与 code_search 在遍历中遇到单个文件无法解析时记录 [walk warning] 并继续扫描其余文件，不再直接中止整次扫描。
+- **脚本与说明对齐**：scripts/start.ps1 与 scripts/e2e-verify.ps1 纳入可选 ead_image 工具计数（8–12）与只读标注校验；llowlist.toml 注释与网关指令补齐 extra_read_roots 对 code_outline 的支持说明，并同步收录 0.6.0 后的中英文文档润色。
+
 ## 0.6.0 (2026-12-10)
 
 ### ✨ 默认密钥脱敏、隔离与后台委派、符号差异与工作区预检
