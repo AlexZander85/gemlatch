@@ -55,20 +55,31 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 ## 两种模式
 
 ### 本地 Coding Agent（默认安全模式）
-零浏览器自动化，100% 官方原生 Streamable HTTP MCP。默认开放 **8 个硬沙箱工具**（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、支持 `create: true` 的 `safe_patch`、`scoped_exec`、`rollback_last`），自带原子快照回滚、`gemlatch workspace set <dir>` 零重启切项目，以及可选外部只读目录 `--read-root <alias=DIR>` 与 opt-in `read_image`（供支持 MCP `ImageContent` 的客户端使用）。详见 [docs/reference.md](docs/reference.md)。
+
+通过官方 Streamable HTTP MCP 与 Gemini 网页端讨论本地仓库，零浏览器自动化。默认模式在 `--root` 下开放 **8 个沙箱工具**，包括用 `safe_patch`（`create: true`）新建文件、用 `scoped_exec` 执行白名单命令，以及用 `rollback_last` 从原子快照恢复。运行 `gemlatch workspace set <dir>` 无需重启即可切换项目。详见 [docs/reference.md](docs/reference.md)。
+
+- **保留协议结构的密钥脱敏**在 v0.6.0 中默认开启，由 `[redaction]` 在 `allowlist.toml` 中配置。读取工具默认拒绝打开 `.env*`、`id_rsa*`、`*.pem`、`*.key` 等敏感文件。`safe_patch` 拒绝引入 `[REDACTED` 占位符的写入。
+- **写入围栏**通过 `safe_patch` 应用 `allowed_write_globs` 和 `forbidden_paths`。需要**乐观并发控制**时，将 `batch_read` 的 `sha256:<16hex>` 文件头中的 16 位十六进制值传给 `expected_sha256`，可在整批写入前拒绝基于旧版本的修改。
+- **外部只读根目录**通过 `--read-root <alias=DIR>` 配置，现支持 `workspace_snapshot`、`code_outline`、`code_search` 和 `batch_read`。支持渲染 MCP `ImageContent` 的客户端也可用 `--enable-read-image` 启用 `read_image` 读取这些目录。
+- **声明行范围**由 `code_outline` 输出，使用零 C 依赖的纯 Rust 解析器，为 Rust 和 TS/TSX 声明提供从 1 开始计数的 `Lstart-Lend` 行范围。`git_diff` 添加带预算的 **`[SYMBOL SUMMARY]`**，标记公开 API 变更。
+- **确定性预检**通过 `workspace_snapshot(include_preflight=true)` 启用，无需调用 shell 即可检查 Git 状态、项目清单和锁文件，以及 CI 工作流触发条件。
 
 ### 子代理模式（`--enable-delegate`）
-额外开放 `get_pending_task` / `report_task_done` 与本机回环 Chrome CDP 编排，让 Claude Code、Cursor 或 Antigravity 单命令外包读码/改码，并支持通过 `gemlatch delegate --attach <FILE>` 安全上传本机图片、PDF 与文档直达 Gemini 网页端原生视觉能力，主代理等待期 `0` Token、完工仅收回 `<= 3 KiB` JSON。运行 `gemlatch doctor` 可一键体检网关、delegate 模式、Chrome CDP 与 Gemini 登录/输入框就绪度。所有工具调用仍走官方 MCP；CDP 不接触凭证，遇登录、人机验证或 Allow/Deny 卡片立即退出 `needs_human`（退出码 `4`）交还人工。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
-运行 `gemlatch delegate --isolate --detach --task-file task.md` 可在干净的 checkout 中后台派单。`gemlatch wait <task_id>` 会返回简要报告，若有独立提交，报告也包含对应的 cherry-pick 命令。
+此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。遇到登录拦截、CAPTCHA 或 Allow/Deny 审批超时会返回 `needs_human`（退出码 `4`）。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+
+- v0.6.0 的**工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
+- **后台执行**通过 `--detach` 启用，返回任务 ID 和后台 worker PID。`gemlatch wait <task_id>` 通过回环接口读取报告，主代理等待期消耗 `0` Token。崩溃后，网关会回收孤立租约。
+- **任务级写入围栏**通过 `--allow-write` 与 `--forbid-write` 在网关写入围栏的基础上进一步限制 `safe_patch`。
+- **全局模型冷却**状态跨工作区持久化。派单遇到限流会返回 `rate_limited`（退出码 `15`）和 `retry_after_sec`。
 
 ## 文档索引
 
 | 文档 | 说明 |
 |---|---|
 | [docs/setup.md](docs/setup.md) | 预编译包、源码构建、Windows 脚本、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障 |
-| [docs/reference.md](docs/reference.md) | 双模式架构、12 个内置工具清单（8 默认 + 4 选配）、`allowlist.toml` 与 `extra_read_roots` 配置、工具输出规范、安全与合规边界 |
-| [docs/delegate-guide.md](docs/delegate-guide.md) | 子代理 `delegate` 指南、Chrome 136 CDP 配置、`--ui-mode`/`--web-model` 门禁、验收门、交叉审查、批量队列、退出码与 `selectors.toml` |
+| [docs/reference.md](docs/reference.md) | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检 |
+| [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本发布历史与逐版变更记录 |

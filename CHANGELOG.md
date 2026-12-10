@@ -2,13 +2,30 @@
 
 ## 0.6.0 (2026-12-10)
 
-- 默认开启文本脱敏，覆盖 MCP 响应、委派上下文、任务验收、工作区账本和委派报告。JSON 响应通过 `redacted_secrets` 返回计数。`batch_read` 支持在脱敏后按原行号续读。
-- `--read-root` 现支持 `workspace_snapshot`、`code_search`、`code_outline` 和 `batch_read`。`safe_patch` 支持静态与任务级写围栏和 `expected_sha256`，并拦截脱敏占位符写回。
-- `delegate --isolate` 使用仓库外的 Git worktree。成功时返回独立分支和提交，`--export-patch-only` 可导出补丁。失败或 worker 异常退出时，网关保留失败补丁并回收 checkout。
-- `delegate --detach` 派单后返回任务 ID 和 worker PID。`gemlatch wait` 通过回环接口等待并读取持久化报告。模型冷却随网关保留，限流返回退出码 `15` 和 `retry_after_sec`。
-- 派单脚本透传隔离、后台执行和任务级写围栏参数，并以仓库相对路径指定子目录的验收工作目录。中英文示例与安装生成的委派规则都列出 `15`（`rate_limited`）。
-- Rust 与 TypeScript 大纲新增声明起止行，`git_diff` 新增带预算的符号和公共 API 变更摘要。`workspace_snapshot(include_preflight=true)` 新增 Git、项目清单和 CI 预检。
-- `read_image` 继续通过 `--enable-read-image` 选配。Gemini Web 的本机图片输入使用 `delegate --attach`。锁文件没有新增 crate。
+### ✨ 默认密钥脱敏、隔离与后台委派、符号差异与工作区预检
+
+- **保留协议结构的密钥脱敏（`[redaction]`）**
+  - 默认在文本切片和 JSON 序列化前过滤凭据，`batch_read` 保留原始行号和续读区间。发现凭据时，JSON 响应包含 `redacted_secrets` 计数，文本工具通过独立的 MCP 内容块提示脱敏。
+  - 默认拦截 `.env*`、`id_rsa*`、`*.pem`、`*.key` 等敏感文件。`allow_paths` 可为指定路径豁免敏感文件名检查，`extra_patterns` 可添加凭据匹配规则。`--no-redact` 只关闭本次网关运行的模式匹配，网关密钥仍按字面值过滤。
+  - 脱敏覆盖 MCP 工具输出、委派上下文、验收输出、工作区账本 `state.json`、任务状态 `tasks.json`，以及 `.runtime/<port>/reports/` 中的报告和导出补丁。`safe_patch` 拒绝写回新增的 `[REDACTED` 占位符。
+- **外部只读根目录、写入围栏与乐观并发控制**
+  - `--read-root <alias=DIR>` 扩展到 `workspace_snapshot`、`code_outline`、`code_search` 和 `batch_read`。以路径所属的根目录为基准过滤保留路径，`code_outline` 也按该根目录跳过 `dist` 目录。读取外部根目录时，`workspace_snapshot` 跳过主仓库的 Git 状态和差异统计。
+  - `safe_patch` 同时应用 `allowlist.toml` 和当前任务的 `allowed_write_globs` / `forbidden_paths`，禁止规则优先。派单时用 `--allow-write` / `--forbid-write` 收紧任务范围。Windows 和 macOS 上匹配忽略大小写，`*` 仅在单个 `/` 分隔的路径组件内匹配，`**` 可匹配下级目录。
+  - `batch_read` 的 `sha256:<16hex>` 文件头取自原始文件字节。`safe_patch` 的 `expected_sha256` 可接收这 16 位十六进制值或完整 SHA-256。比较并交换（CAS）在整批写入前检查修改前的原始字节，同一文件的多项修改使用同一原始值。哈希不匹配时整批拒绝。
+- **仓库外隔离、后台委派与模型限流**
+  - `delegate --isolate` 在仓库外的系统缓存目录创建 Git worktree，从 `HEAD` 或 `--base-ref` 检出。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。网关同时只持有一个隔离租约，冲突的派单或工作区切换返回 `409 workspace_conflict`。
+  - 成功的隔离提交写入 `gemlatch/<task_id>`，报告返回 `isolation_branch`、`commit_sha` 及 `merge_command` 中的 `git cherry-pick` 命令。`--export-patch-only` 导出补丁。失败改动保存在 `.runtime/<port>/reports/<task_id>.failed.patch`，含脱敏占位符的补丁仅供检查。
+  - `delegate --detach` 派单后返回任务 ID 与后台 worker PID。`gemlatch wait <task_id>` 通过本机回环接口只读等待并获取持久化报告，主代理等待期消耗 `0` Token。worker 崩溃后，网关回收孤立租约、保存可用的失败补丁并恢复原工作区。
+  - 页面探针区分 `captcha_required` 和 `rate_limited`。CAPTCHA 交由人工处理（退出码 `4`，`needs_human`），模型限流返回退出码 `15`（`rate_limited`）和 `retry_after_sec`。全局模型冷却状态持久化在网关运行目录中，跨工作区保留，后续派单会跳过冷却中的 `--web-model` 候选项。
+- **纯 Rust 声明行范围、符号差异与工作区预检**
+  - `code_outline` 使用 Rust `syn` 和 TS/TSX `Parser` 输出从 1 开始计数的声明行范围 `Lstart-Lend`，单行声明显示为 `Lstart`。解析无 C 依赖。
+  - `git_diff` 为 Rust、TS 和 TSX 生成带预算的 `[SYMBOL SUMMARY]`。`+` 表示新增，`-` 表示移除，`~` 表示内部实现或私有签名变更，`!` 表示公开 API 签名变更，`! -` 表示移除公开符号。摘要上限为 20 个文件、每个文件版本 256 KiB 和 3 秒。
+  - `workspace_snapshot(include_preflight=true)` 无需调用 shell 即可确定性地检查 Git 状态、Rust 和 Node 的清单及锁文件、Python 和 Go 的清单，以及 CI 工作流触发条件。单项失败会报告警告，其余检查继续。
+- **文档、派单模板与验证**
+  - 中英文 `README` 新增配套项目表，介绍 GemLatch、OrchRuntime、tracejit 和 mergetx。工具参考、委派指南和安装说明同步更新。
+  - `examples/dispatch-delegate.{ps1,sh}` 透传隔离、后台执行和任务级写入围栏参数。对仓库子目录派单并配置验收时，脚本用仓库相对路径设置 `acceptance_cwd`，使验收在隔离工作树的对应子目录执行。`examples/delegation-rule*.md` 和 `gemlatch install-rule` 生成的中英文规则同步加入退出码 `15`（`rate_limited`）。
+  - `read_image` 继续通过 `--enable-read-image` 选配，适用于支持 MCP `ImageContent` 的客户端。Gemini 网页端本机图片输入使用 `delegate --attach`。
+  - 发布归档纳入 `NOTICE`，macOS 构建显式使用 Apple Silicon 的 `aarch64-apple-darwin` 目标。`Cargo.lock` 未引入新 crate，`globset` 和 `sha2` 由传递依赖提升为直接依赖。227 项自动化测试通过。
 
 ## 0.5.2 (2026-12-09)
 
