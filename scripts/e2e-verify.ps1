@@ -174,10 +174,11 @@ Run-Case 2 'Local health endpoint' {
     $script:ExpectedTools = $tools
     $script:ExpectedShell = [bool]$json.shell_exec
     $script:ExpectedDelegate = [bool]$json.delegate
-    $calcTools = 8 + $(if ($script:ExpectedShell) { 1 } else { 0 }) + $(if ($script:ExpectedDelegate) { 2 } else { 0 })
+    $script:ExpectedReadImage = $null -ne $json.PSObject.Properties['read_image'] -and [bool]$json.read_image
+    $calcTools = 8 + [int]$script:ExpectedShell + (2 * [int]$script:ExpectedDelegate) + [int]$script:ExpectedReadImage
     $modeOk = ($tools -eq $calcTools)
     $ok = ($response.Status -eq 200 -and $null -ne $json -and $modeOk)
-    [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools; shell_exec=$($json.shell_exec); delegate=$($json.delegate)" }
+    [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools; shell_exec=$($json.shell_exec); delegate=$($json.delegate); read_image=$script:ExpectedReadImage" }
 }
 
 Run-Case 3 'Tunnel header isolation' {
@@ -210,8 +211,8 @@ Run-Case 6 'tools & safety annotations (mode-aware)' {
     $reply = Invoke-Mcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/list' }
     if ($reply.Status -ne 200 -or $null -eq $reply.Json.result) { throw "tools/list HTTP $($reply.Status)" }
     $tools = @($reply.Json.result.tools)
-    $expected = if ($null -ne $script:ExpectedTools -and $script:ExpectedTools -in @(8, 9, 10, 11)) { $script:ExpectedTools } else { 9 }
-    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read', 'git_diff', 'get_pending_task')
+    $expected = if ($null -ne $script:ExpectedTools -and $script:ExpectedTools -in (8..12)) { $script:ExpectedTools } else { 9 }
+    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read', 'git_diff', 'get_pending_task', 'read_image')
     $nonDestructiveWrite = @('report_task_done')
     $ok = ($tools.Count -eq $expected)
     foreach ($tool in $tools) {
@@ -225,8 +226,10 @@ Run-Case 6 'tools & safety annotations (mode-aware)' {
     }
     $hasShell = (@($tools.name) -contains 'shell_exec')
     $hasDelegate = (@($tools.name) -contains 'get_pending_task') -and (@($tools.name) -contains 'report_task_done')
+    $hasReadImage = @($tools.name) -contains 'read_image'
     $ok = $ok -and ($hasShell -eq [bool]$script:ExpectedShell)
     $ok = $ok -and ($hasDelegate -eq [bool]$script:ExpectedDelegate)
+    $ok = $ok -and ($hasReadImage -eq [bool]$script:ExpectedReadImage)
     $ok = $ok -and (@($tools.name | Sort-Object -Unique).Count -eq $expected)
     [pscustomobject]@{ Passed = $ok; Detail = "HTTP 200; expected=$expected; count=$($tools.Count); shell_exec=$hasShell; names=$(($tools | ForEach-Object { $_.name }) -join ',')" }
 }

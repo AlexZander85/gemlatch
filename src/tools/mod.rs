@@ -617,7 +617,7 @@ impl ServerHandler for McpServer {
         let aliases = core.read_root_aliases();
         if !aliases.is_empty() {
             instructions.push_str(&format!(
-                " [extra_read_roots (read-only: read_image, batch_read, code_search, workspace_snapshot; never writable): {}]",
+                " [extra_read_roots (read-only: read_image, batch_read, code_outline, code_search, workspace_snapshot; never writable): {}]",
                 aliases.join(", ")
             ));
         }
