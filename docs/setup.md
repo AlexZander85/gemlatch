@@ -75,7 +75,7 @@ Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secr
 1. **Set Google Account language to English (United States)** at [myaccount.google.com/language](https://myaccount.google.com/language) and reload Gemini Web.
 2. **Open Developer Mode**: at [gemini.google.com](https://gemini.google.com), open the top-left sidebar and click `</> Developer Mode` under **Preferences**.
 3. **Create a Custom MCP App**: paste your full `https://.../mcp/<key>` URL and select `Streamable HTTP`.
-4. **Verify discovered tool count**: expect **8** (safe mode), **9** (`--enable-shell-exec`), **10** (`--enable-delegate`), or **11** (both). Run `.\scripts\verify-public.ps1 -FullSmoke` if counts differ.
+4. **Verify the discovered tool count.** Expect **8** (safe mode), **9** (`--enable-shell-exec`), **10** (`--enable-delegate`), or **11** (both). With `--enable-read-image`, each count increases by one, up to **12** tools with all three flags. Run `.\scripts\verify-public.ps1 -FullSmoke` if counts differ.
 5. **Chat with `@<AppName>`**: mention `@<AppName>` **once per new conversation** to activate it (follow-up turns in the same chat do not need `@`; `gemlatch delegate --new-chat --mention <name>` handles activation and `--continue` skips `@`).
 
 ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)

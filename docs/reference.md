@@ -11,7 +11,7 @@ flowchart TD
     BUS -->|"Prompt + --ui-mode / --web-model gates"| WEB["Gemini Web (English UI / Developer Mode / Native Allow-Deny)"]
     WEB -->|"HTTPS Streamable HTTP POST /mcp/<256-bit-key>"| TUN["HTTPS Tunnel (ngrok / Cloudflare Tunnel)"]
     TUN -->|"127.0.0.1:3006 (loopback only)"| GW["gemlatch Gateway (SandboxPath / .mcp-trash / WorkspaceLedger)"]
-    GW -->|"report_task_done -> <=3 KiB JSON + exit 0-7, 10-14"| AG
+    GW -->|"report_task_done -> <=3 KiB JSON + exit 0-7, 10-15"| AG
 ```
 
 **Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `read_image`, `extra_read_roots_count`, `redaction`, `isolation_lease`, `fs_mode`, `unrestricted_fs`; `gemlatch doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
@@ -25,12 +25,12 @@ flowchart TD
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
-| `workspace_snapshot` | `readOnlyHint: true` | `.gitignore`-aware tree (`depth=3`, `max_entries=500`), scoped `git status --short` / `git diff --stat`, and reserved `WorkspaceLedger` tail. |
-| `code_outline` | `readOnlyHint: true` | `.rs` via `syn` AST (with syntax fallback); `.ts/.tsx` via pure-Rust lexical scanner (top-level `interface/type/enum/class/function`, exported functions/components, class methods, exact 1-based lines, no bodies; skips `.d.ts`, `dist/`, `node_modules/`). |
+| `workspace_snapshot` | `readOnlyHint: true` | `.gitignore`-aware tree (`depth=3`, `max_entries=500`), scoped `git status --short` / `git diff --stat`, and reserved `WorkspaceLedger` tail. Optional `include_preflight` adds Git, project manifest, and CI checks. |
+| `code_outline` | `readOnlyHint: true` | `.rs` via `syn` AST (with syntax fallback) and `.ts/.tsx` via a pure-Rust lexical scanner. Reports 1-based start and end line ranges (`Lstart-Lend`) for declarations. The TS scanner covers top-level `interface/type/enum/class/function`, exported functions/components, and class methods, and skips bodies, `.d.ts`, `dist/`, and `node_modules/`. |
 | `code_search` | `readOnlyHint: true` | Embedded `grep-searcher` + `ignore`; skips binaries & `target/`; supports regex, `glob`, `subpath`, `context` (default `2`), `max_hits` (default `60`). |
-| `batch_read` | `readOnlyHint: true` | Up to `8` file ranges (`1`-based inclusive `L{n}:` lines + total lines), default `96 KiB` cap; truncates on complete lines with JSON continuation ranges. |
-| `git_diff` | `readOnlyHint: true` | Literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `subpath`, `max_bytes` (default `96 KiB`); disables external diff/textconv; reports truncation file/hunk and untracked-file notice. |
-| `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: edits existing files (verifying exact `old_str` count == `expect`, default `1`) or creates new files with `create: true` (empty `old_str`, omitted `expect`, non-existent path) -> `.mcp-trash/` snapshot -> atomic rename / `persist_noclobber` with failure compensation -> `similar` unified diff. Optional `verify` runs any `read_only = true` preset in the same turn. |
+| `batch_read` | `readOnlyHint: true` | Up to `8` file ranges (`1`-based inclusive `L{n}:` lines + total lines) with a `sha256:<16hex>` header computed from the original bytes. Redacts text before slicing and truncates at complete lines with JSON continuation ranges (default `96 KiB` cap). |
+| `git_diff` | `readOnlyHint: true` | Literal workspace `paths` with optional `staged`, `base_ref`, `context_lines`, `subpath`, and `max_bytes` (default `96 KiB`). Disables external diff/textconv, reports truncation file/hunk and untracked files, and adds `[SYMBOL SUMMARY]` for supported symbol changes. |
+| `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch. Edits require an exact `old_str` count (`expect` defaults to `1`). Creates require `create: true`, empty `old_str`, omitted `expect`, and a new path. Optional `expected_sha256` enforces compare-and-swap (CAS) against the original bytes. The `allowed_write_globs` and `forbidden_paths` write fence applies to each edit, and edits that introduce redaction placeholders are rejected. Snapshots in `.mcp-trash/` precede atomic rename or `persist_noclobber` with failure compensation. Returns a `similar` unified diff. Optional `verify` runs a `read_only = true` preset in the same turn. |
 | `scoped_exec` | `destructiveHint: true` | Direct `Command::new` execution of an `allowlist.toml` preset (no shell, metacharacters blocked, `18s` hard timeout, `kill_on_drop`, output capped at first `4 KiB` + last `12 KiB`). |
 | `rollback_last` | `destructiveHint: true` | Atomically restores modified files' contents and permissions and deletes files created by the latest or specified `snapshot_id` from `.mcp-trash/` (supports cross-directory rollback in unrestricted mode with protected-path checks). |
 | `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default) or CMD; `subpath`, `60s` default / `300s` max timeout, UTF-8, process-tree kill, head/tail capture, JSON output; logged locally, no OS sandbox/rollback. |
@@ -40,7 +40,7 @@ flowchart TD
 
 ## Configuration & Tool Specs (`allowlist.toml`)
 
-Loaded from `--allowlist <path>` (or next to the binary). Startup **fails closed** if the allowlist resolves inside `--root`. Top-level keys:
+Loaded from `--allowlist <path>` (or next to the binary). Startup **fails closed** if the allowlist resolves inside `--root`.
 
 ```toml
 max_timeout_ms = 18000        # scoped_exec only; 18s hard cap unchanged
@@ -50,6 +50,12 @@ enable_delegate = false       # default off; or --enable-delegate
 allow_unrestricted_fs = false # default off; or --unrestricted-fs
 allow_read_image = false      # default off; or --enable-read-image
 # extra_read_roots = []       # optional array or [extra_read_roots] alias = "DIR" table (read-only)
+allowed_write_globs = []
+forbidden_paths = []
+
+[redaction]
+enabled = true
+block_sensitive_files = true
 ```
 
 Shipped [`allowlist.toml`](../allowlist.toml) includes only non-mutating presets: `cargo_check` (`read_only = true`, `cargo check --message-format=short`, no extra args, valid `verify`), `cargo_test` (`cargo test`, extra args `^[a-zA-Z0-9_:\-]+$`, not a `verify` target), and `git_readonly` (`read_only = true`, `status/diff/log/branch` with `--no-ext-diff --no-textconv`, valid `verify`). Multi-language (`python`, `node`, `go`) and `writable` (`cargo_any`, `git_any` — 19 local subcommands, never snapshotted or valid `verify`) templates live in `examples/`. Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, `.sh`) and metacharacters are rejected in `scoped_exec` presets only (not `shell_exec`).
@@ -57,7 +63,7 @@ Shipped [`allowlist.toml`](../allowlist.toml) includes only non-mutating presets
 - **`batch_read` continuation**: respects independent entry/hit/`8 MiB` file limits; ends truncated output with `[BATCH_READ_TRUNCATION]` + JSON `{"truncated":true,"max_bytes":98304,"resume":[{"path":...,"last_output_line":420,"remaining_start_line":421,"remaining_end_line":900,"total_lines":900}]}` (`last_output_line=null` if not started; oversized single line or insufficient metadata budget returns an explicit error).
 - **`shell_exec`**: `{"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}`. `subpath` defaults to `.` (rejects `..` & symlink escape); `timeout_ms` defaults to `60000`, caps at `300000`, rejects `0` (guard adds `5s` cleanup grace vs `20s` for ordinary tools). Non-Windows PowerShell requires `pwsh`; `cmd` is Windows-only (Windows preserves a console for CMD encoding). Each stream retains first `8 KiB` + last `56 KiB` (`64 KiB` raw + omission marker) on valid UTF-8 boundaries; Windows Job Objects / Unix process groups terminate the whole tree and bound pipe draining. Last `10` records are stored in `.mcp-trash/state.json` (`recent_commands`) and invalidate prior checks — **do not put secrets in commands**.
 - **`git_diff`**: `{"paths":["src/main.rs"],"staged":false,"base_ref":"HEAD","context_lines":3,"max_bytes":98304}`. Empty/omitted `paths` diffs the whole workspace (supports deleted tracked files); `context_lines` max `1000`; `max_bytes` range `1024..16777216`; disables external diff/textconv/color/renames and excludes generated/internal dirs; `[GIT_DIFF_TRUNCATION]` JSON reports file, last line/hunk, and remaining bytes.
-- **TypeScript outline**: pure-Rust lexical scanner (no tree-sitter/C dependency); skips comments, strings, templates, regexes, JSX; emits `file: Lline signature | ...` with declaration-keyword lines (method names for class methods). Not a type checker: skips namespaces, interface members, destructured bindings, arbitrary HOC aliases; heuristic regex/JSX disambiguation; template/JSX nesting cap `64`.
+- **TypeScript outline** uses a pure-Rust lexical scanner (no tree-sitter/C dependency) that skips comments, strings, templates, regexes, and JSX. It emits `file: Lstart-Lend signature | ...` with ranges starting at the declaration keyword or class method name, and uses `Lstart` for single-line declarations. It skips namespaces, interface members, destructured bindings, and arbitrary HOC aliases. Regex/JSX disambiguation is heuristic, and template/JSX nesting is capped at `64`.
 
 ## Compliance & Security Guardrails
 
@@ -67,7 +73,7 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 |---|---|
 | **Protocol Layer** | **Core MCP Gateway**: 100% official Streamable HTTP MCP (`rmcp` + native `readOnlyHint`/`destructiveHint` + Allow/Deny cards). **Optional `delegate` layer**: loopback-only Chrome CDP (`127.0.0.1`/`localhost`) for prompt input/polling — all tool calls still run over official MCP. |
 | **Credentials & Concurrency** | **Zero credential touch** (never reads cookies/tokens/passwords); single personal signed-in Chrome profile; local task bus enforces one active task at a time (`409 Conflict` on overlap). |
-| **Human-in-the-Loop Red Lines** | No headless spoofing; never bypasses or auto-clicks login walls, CAPTCHA/rate limits, or Allow/Deny cards — exits with code `4` (`needs_human`). |
+| **Human-in-the-Loop Red Lines** | GemLatch uses the signed-in browser and leaves sign-in, CAPTCHA, and Allow/Deny actions to the user. Sign-in or CAPTCHA blocks and approval timeouts return code `4` (`needs_human`). Model rate limits return code `15` (`rate_limited`). |
 | **Data Path** | Pure local binary, zero third-party relay or telemetry; direct traffic over your own HTTPS tunnel. |
 
 1. **Mode Boundary & ToS Note**: Mode 1 (Local Coding Agent) uses **zero CDP / zero browser automation** and follows [Google's Custom Connected Apps docs](https://support.google.com/gemini/answer/17209137). Mode 2 adds local real-browser input assistance on top of official MCP; platform policies remain governed by Google's Terms of Service — use strictly with your own personal account for normal development.

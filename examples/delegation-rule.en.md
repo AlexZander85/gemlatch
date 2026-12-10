@@ -63,6 +63,7 @@ EOF
 
 - Pass `-Mode continue` / `--mode continue` on rework rounds to reuse the active chat tab without `@`-mentioning again.
 - Cross-project dispatch: `-AutoSwitchWorkspace` / `--auto-switch-workspace` forwards `--workspace` to hot-switch the idle gateway, or start the gateway with explicit `--unrestricted-fs`; never bypass checks silently.
+- Use `-Isolate` / `--isolate` for a separate worktree. For background dispatch, pass `-Detach` / `--detach` and wait with `gemlatch wait <task_id>`.
 
 ## 4. Layered Verification & 2-Round Circuit Breaker
 
@@ -87,6 +88,7 @@ EOF
 | `12` | `cdp_unavailable` | Check Chrome `--remote-debugging-port=9222` (on Windows run `scripts\start-chrome.ps1`) and login state |
 | `13` | `gate_mismatch` | Check active Gemini Web `-UiMode` / `--ui-mode` or `-WebModel` / `--web-model` |
 | `14` | `review_rejected` | `-CrossReview` / `--cross-review` found `BLOCKER` or `CHANGES_REQUESTED`; rework from `review` |
+| `15` | `rate_limited` | Wait for the model cooldown indicated by `retry_after_sec` |
 
 > **Exit Code `10` Stop-and-Notify Rule**: If dispatch returns exit code `10` (`gateway_unreachable` or `delegate_disabled`), **never fall back to executing heavy reading or multi-file edits on the host agent**; stop immediately and ask the user to start the Mode 2 gateway (`start-delegate.bat` or `scripts/start.ps1 -EnableDelegate`).
 >

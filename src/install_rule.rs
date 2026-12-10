@@ -446,6 +446,7 @@ GEMLATCH_TASK
 | `12` | `cdp_unavailable` | 检查 Chrome 调试端口和登录状态 |
 | `13` | `gate_mismatch` | 核对 Gemini Web 界面模式和模型 |
 | `14` | `review_rejected` | 根据审查意见返工 |
+| `15` | `rate_limited` | 按 `retry_after_sec` 等待模型冷却后再试 |
 
 禁止绕过 Allow/Deny 卡片或自动点击 Allow。登录、验证码及授权决定由用户本人处理。禁止打印 `secret.key` 或 `current-mcp-url.txt` 的内容。
 "#
@@ -492,6 +493,7 @@ Write the UTF-8 task file and run the dispatch script in one terminal call. Wait
 | `12` | `cdp_unavailable` | Check the Chrome debugging port and sign-in state |
 | `13` | `gate_mismatch` | Check Gemini Web's UI mode and model |
 | `14` | `review_rejected` | Rework based on review findings |
+| `15` | `rate_limited` | Wait for the model cooldown indicated by `retry_after_sec` |
 
 Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAPTCHA, and approval decisions. Never print the contents of `secret.key` or `current-mcp-url.txt`.
 "#
@@ -605,6 +607,7 @@ mod tests {
                     "`report_path`",
                     "**`10`**",
                     "`gateway_unreachable`",
+                    "| `15` | `rate_limited` |",
                     "STOP",
                     "Allow/Deny",
                     "`secret.key`",

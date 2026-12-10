@@ -68,7 +68,21 @@ param(
 
     [switch]$AutoSwitchWorkspace,
 
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+
+    [switch]$Isolate,
+
+    [string]$BaseRef = '',
+
+    [switch]$ExportPatchOnly,
+
+    [switch]$ShareCargoTarget,
+
+    [switch]$Detach,
+
+    [string[]]$AllowWrite = @(),
+
+    [string[]]$ForbidWrite = @()
 )
 
 Set-StrictMode -Version Latest
@@ -315,7 +329,7 @@ if ($isBatch) {
     }
     $effectiveAcceptanceCwd = $AcceptanceCwd.Trim()
     if ([string]::IsNullOrWhiteSpace($effectiveAcceptanceCwd) -and $Acceptance.Count -gt 0 -and $isSubdirOfRoot) {
-        $effectiveAcceptanceCwd = $resolvedTargetDir
+        $effectiveAcceptanceCwd = $resolvedTargetDir.Substring($resolvedRootNorm.Length + 1).Replace('\', '/')
     }
     if (-not [string]::IsNullOrWhiteSpace($effectiveAcceptanceCwd)) {
         $baseArgs += @('--acceptance-cwd', $effectiveAcceptanceCwd)
@@ -340,6 +354,31 @@ if ($isBatch) {
     }
     if ($FailOnReviewBlocker) {
         $baseArgs += '--fail-on-review-blocker'
+    }
+    if ($Isolate) {
+        $baseArgs += '--isolate'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
+        $baseArgs += @('--base-ref', $BaseRef)
+    }
+    if ($ExportPatchOnly) {
+        $baseArgs += '--export-patch-only'
+    }
+    if ($ShareCargoTarget) {
+        $baseArgs += '--share-cargo-target'
+    }
+    if ($Detach) {
+        $baseArgs += '--detach'
+    }
+    foreach ($glob in $AllowWrite) {
+        if (-not [string]::IsNullOrWhiteSpace($glob)) {
+            $baseArgs += @('--allow-write', $glob)
+        }
+    }
+    foreach ($glob in $ForbidWrite) {
+        if (-not [string]::IsNullOrWhiteSpace($glob)) {
+            $baseArgs += @('--forbid-write', $glob)
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($UiMode)) {
         $baseArgs += @('--ui-mode', $UiMode.Trim())
@@ -427,8 +466,8 @@ if ($isBatch -and $needsWorkspaceSwitch) {
 }
 
 $res = Invoke-DelegateOnce $baseArgs
-# Retry once on new-chat cold-start input box timeout.
-if (-not $isBatch -and ($res.Code -eq 1 -or $res.Code -eq 12) -and $Mode -eq 'new' -and $res.Stderr -match 'input box did not become ready within \d+s') {
+# Retry once on a foreground new-chat cold-start input box timeout.
+if (-not $isBatch -and -not $Detach -and ($res.Code -eq 1 -or $res.Code -eq 12) -and $Mode -eq 'new' -and $res.Stderr -match 'input box did not become ready within \d+s') {
     Start-Sleep -Seconds 2
     $res = Invoke-DelegateOnce $baseArgs
 }

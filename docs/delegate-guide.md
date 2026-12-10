@@ -226,6 +226,7 @@ gemlatch delegate --prompt "检查临时日志" --attach C:\temp\debug.log --att
 | `12` | `cdp_unavailable` | Chrome CDP 不可达或页面未就绪 |
 | `13` | `gate_mismatch` | 当前 `--ui-mode` 或 `--web-model` 不满足门禁要求 |
 | `14` | `review_rejected` | `--cross-review` 发现 `BLOCKER` / `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker` |
+| `15` | `rate_limited` | Gemini Web 模型限流，`retry_after_sec` 表示重试前的等待秒数 |
 
 ## 4. 自定义 DOM 选择器覆盖
 
@@ -256,7 +257,11 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
   - Windows PowerShell：[`examples/dispatch-delegate.ps1`](../examples/dispatch-delegate.ps1)
   - Linux / macOS Bash：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)
 
-脚本会自动绕过代理检查 `/health`（不可达返回退出码 `10`）、校验目标目录是否位于 `gateway_root` 内（越界返回退出码 `11`，位于子目录且传了 `-Acceptance` 时自动填充 `--acceptance-cwd`；传入 `-AutoSwitchWorkspace` / `--auto-switch-workspace` 时支持普通派单与 `-BatchFile` / `--batch-file` 模式热切工作区）、透传 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`（默认不强制，可通过 `GEMLATCH_WEB_MODEL` 或传参指定），并在新对话冷启动超时（退出码 `1` 或 `12`）时自动重试 1 次。
+脚本会绕过代理检查 `/health`（不可达返回 `10`），并校验目标目录（越出 `gateway_root` 返回 `11`）。目标目录位于 `gateway_root` 的子目录且传了 `-Acceptance` / `--acceptance` 时，脚本默认用仓库相对路径填充 `--acceptance-cwd`。`-AutoSwitchWorkspace` / `--auto-switch-workspace` 支持单任务与 `-BatchFile` / `--batch-file` 模式热切工作区。
+
+脚本支持 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`。可通过 `GEMLATCH_WEB_MODEL` 或参数指定模型。
+
+单任务模式还透传 `-Isolate` / `--isolate`、`-BaseRef` / `--base-ref`、`-ExportPatchOnly` / `--export-patch-only`、`-ShareCargoTarget` / `--share-cargo-target`、`-Detach` / `--detach`、`-AllowWrite` / `--allow-write` 和 `-ForbidWrite` / `--forbid-write`。PowerShell 可用数组传入多个路径模式，Bash 可重复传入相应选项。前台新对话遇到输入框冷启动超时（退出码 `1` 或 `12`）时，脚本会自动重试一次。
 
 ## 6. FAQ：为什么 Gemini 网页端会一直弹 Allow / Deny 授权窗口？如何减少弹窗？
 
@@ -272,6 +277,7 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
 3. **按需使用 Gemini 原生“本对话始终允许”选项**：在可信仓库中，若 Gemini 网页端官方弹窗提供了类似“本对话始终允许”的原生勾选/选项，可由用户本人按需手动开启。
 
 > **重要澄清**：`--unrestricted-fs`（自由模式）**仅放开跨目录/跨盘路径边界**，**不会**关闭或减少 Gemini 网页端的 Allow / Deny 确认卡片。
+
 ## 隔离派单与后台等待
 
 ```powershell

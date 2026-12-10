@@ -20,6 +20,8 @@ CROSS_REVIEW=0
 REVIEW_MODEL=""
 REVIEW_TIMEOUT_SEC=300
 FAIL_ON_REVIEW_BLOCKER=0
+DELEGATE_ARGS=()
+DETACH=0
 BATCH_FILE=""
 STOP_ON_ERROR=0
 MENTION="${GEMLATCH_MENTION:-gemlatch}"
@@ -55,6 +57,9 @@ while [[ $# -gt 0 ]]; do
     --review-model) REVIEW_MODEL="$2"; shift 2 ;;
     --review-timeout-sec) REVIEW_TIMEOUT_SEC="$2"; shift 2 ;;
     --fail-on-review-blocker) FAIL_ON_REVIEW_BLOCKER=1; shift ;;
+    --isolate|--export-patch-only|--share-cargo-target) DELEGATE_ARGS+=("$1"); shift ;;
+    --base-ref|--allow-write|--forbid-write) DELEGATE_ARGS+=("$1" "$2"); shift 2 ;;
+    --detach) DETACH=1; DELEGATE_ARGS+=("$1"); shift ;;
     --batch-file) BATCH_FILE="$2"; shift 2 ;;
     --stop-on-error) STOP_ON_ERROR=1; shift ;;
     --mention) MENTION="$2"; shift 2 ;;
@@ -176,7 +181,7 @@ will_switch = False
 is_subdir = False
 if root:
     root_real = os.path.realpath(root)
-    is_subdir = target_real.startswith(root_real + os.sep)
+    is_subdir = target_real != root_real and target_real.startswith(os.path.join(root_real, ""))
     inside = target_real == root_real or is_subdir
     if not inside and not unrestricted_fs:
         if auto_switch:
@@ -300,8 +305,14 @@ else
   if [[ "$ATTACH_ANY" -eq 1 ]]; then
     CMD+=(--attach-any)
   fi
-  if [[ -z "$ACCEPTANCE_CWD" && ${#ACCEPTANCE[@]} -gt 0 && "$IS_SUBDIR" -eq 1 && -n "$TARGET_REAL" ]]; then
-    ACCEPTANCE_CWD="$TARGET_REAL"
+  if [[ -z "$ACCEPTANCE_CWD" && ${#ACCEPTANCE[@]} -gt 0 && "$IS_SUBDIR" -eq 1 ]]; then
+    ACCEPTANCE_CWD="$(python3 - "$PREFLIGHT_JSON" <<'PY'
+import json, os, sys
+
+preflight = json.loads(sys.argv[1])
+print(os.path.relpath(preflight["target_dir"], os.path.realpath(preflight["gateway_root"])))
+PY
+)"
   fi
   if [[ -n "$ACCEPTANCE_CWD" ]]; then
     CMD+=(--acceptance-cwd "$ACCEPTANCE_CWD")
@@ -327,6 +338,9 @@ else
   if [[ "$FAIL_ON_REVIEW_BLOCKER" -eq 1 ]]; then
     CMD+=(--fail-on-review-blocker)
   fi
+  if [[ -n "${DELEGATE_ARGS[0]:-}" ]]; then
+    CMD+=("${DELEGATE_ARGS[@]}")
+  fi
   if [[ -n "$UI_MODE" ]]; then
     CMD+=(--ui-mode "$UI_MODE")
   fi
@@ -342,32 +356,29 @@ else
 fi
 
 run_once() {
-  local err_file
-  err_file="$(mktemp)"
-  set +e
-  "${CMD[@]}" 2>"$err_file"
-  local rc=$?
-  set -e
+  local err_file rc=0
+  err_file="$(mktemp)" || return $?
+  LAST_STDOUT="$("${CMD[@]}" 2>"$err_file")" || rc=$?
   LAST_STDERR="$(cat "$err_file")"
   rm -f "$err_file"
   return "$rc"
 }
 
+LAST_STDOUT=""
 LAST_STDERR=""
-set +e
-run_once
-RC=$?
-set -e
+RC=0
+run_once || RC=$?
 
-if [[ "$IS_BATCH" -eq 0 && ( "$RC" -eq 1 || "$RC" -eq 12 ) && "$MODE" == "new" && "$LAST_STDERR" =~ input\ box\ did\ not\ become\ ready\ within\ [0-9]+s ]]; then
+if [[ "$IS_BATCH" -eq 0 && "$DETACH" -eq 0 && ( "$RC" -eq 1 || "$RC" -eq 12 ) && "$MODE" == "new" && "$LAST_STDERR" =~ input\ box\ did\ not\ become\ ready\ within\ [0-9]+s ]]; then
   sleep 2
-  set +e
-  run_once
-  RC=$?
-  set -e
+  RC=0
+  run_once || RC=$?
 fi
 
 if [[ -n "$LAST_STDERR" ]]; then
   printf '%s\n' "$LAST_STDERR" >&2
+fi
+if [[ -n "$LAST_STDOUT" ]]; then
+  printf '%s\n' "$LAST_STDOUT"
 fi
 exit "$RC"
