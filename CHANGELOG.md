@@ -1,5 +1,17 @@
 # Changelog / 更新说明
 
+## 0.6.3 (2026-12-11)
+
+### 🔒 安全加固与 Windows 隔离工作树兼容性修复
+
+- **非隔离只读任务（`recon` / `review`）服务端强制门禁**：
+  - 将 `TaskBus::can_mutate_isolation` 统一收拢为 `TaskBus::check_mutation(isolation_branch)`，在 `AgentTools::check_mutation` 中对非隔离模式同样校验当前活跃委派任务模板；当 `recon` 或 `review` 任务处于未终态时，服务端直接拦截 `safe_patch`、`rollback_last`、`scoped_exec` 与 `shell_exec`，仅保留只读工具可用（无活跃委派任务或任务进入终态后恢复原有行为）。
+  - 在 `TaskBus::submit_task_at` 中禁止只读模板（`recon` / `review`）配置 `allowed_write_globs` 或 `forbidden_paths`，提前拦截矛盾的任务写入规则配置。
+- **Windows 运行时目录校验与隔离工作树缓存加固**：
+  - 在 `runtime_state::make_directory` 的 Windows 分支显式拦截 `FILE_ATTRIBUTE_REPARSE_POINT`（`0x0400`），同时在已逐级拒绝重解析点的前提下对规范路径比较忽略 ASCII 大小写差异，避免 NTFS 大小写保留特性误触发 `"runtime directory resolves through a link"`。
+  - `worktree::cache_dir` 支持 `GEMLATCH_WORKTREE_CACHE` 绝对路径环境变量覆盖，并将 `delegate_e2e` 的 `GatewayGuard` 测试夹具隔离到各自临时目录，避免测试污染宿主 `%LOCALAPPDATA%\gemlatch\worktrees`。
+- **验证与测试覆盖**：补强非隔离只读拦截全工具异步回归测试与 Windows Junction 拦截单测，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --locked`（241 项测试）全部通过。
+
 ## 0.6.2 (2026-12-10)
 
 ### 🐛 委派链路与 Gemini Web 前端兼容修复（Issue [#7](https://github.com/DicSeek/gemlatch/issues/7)，感谢 [@divingyu](https://github.com/divingyu) 详尽实测与绕过方案反馈）
