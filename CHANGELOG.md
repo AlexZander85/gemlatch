@@ -1,5 +1,12 @@
 # Changelog / 更新说明
 
+## 0.6.4 (2026-12-11)
+
+### 🐛 Unix 进程组收尾清理兼容性修复（Issue [#9](https://github.com/DicSeek/gemlatch/issues/9)，PR [#10](https://github.com/DicSeek/gemlatch/pull/10)，感谢 [@iknow2do](https://github.com/iknow2do) 定位与反馈）
+
+- **Unix `TreeGuard::terminate()` 非致命错误处理**：先通过 `self.process_group.take()` 清理进程组状态，防止异常路径遗留状态并在 `Drop` 时重复 `kill`；将 `libc::EPERM` 与 `libc::ESRCH` 统一归类为可忽略的非致命信号错误（`is_ignorable_kill_errno`），修复 macOS 上 `scoped_exec` 启动 Chrome 等派生产物后在进程组收尾 `kill(-pgid, SIGKILL)` 阶段触发 `Operation not permitted (os error 1)` 的问题。
+- **进程结果保护与测试覆盖**：`run_with_capture()` 末尾的 `tree.terminate()` 改为 best-effort 清理（`let _ = tree.terminate();`），避免收尾清理失败吞掉子进程已取得的退出码与标准输出/错误；补充 Unix 平台 `kill_errno_classification` 与 `terminate_clears_process_group` 单元测试，Windows/Linux/macOS CI 全部通过。
+
 ## 0.6.3 (2026-12-11)
 
 ### 🔒 安全加固与 Windows 隔离工作树兼容性修复
