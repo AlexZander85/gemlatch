@@ -60,6 +60,8 @@ impl GatewayGuard {
         let allowlist = dir.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
         let key_file = dir.path().join("secret.key");
+        let worktree_cache = dir.path().join("worktree-cache");
+        fs::create_dir(&worktree_cache).unwrap();
         let port = free_port();
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gemlatch"));
@@ -81,6 +83,7 @@ impl GatewayGuard {
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
+        cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())

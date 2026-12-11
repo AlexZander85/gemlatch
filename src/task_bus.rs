@@ -441,19 +441,34 @@ impl TaskBus {
         }
     }
 
-    pub(crate) fn can_mutate_isolation(&self, branch: &str) -> bool {
-        self.state
-            .lock()
-            .expect("task bus mutex poisoned")
+    pub(crate) fn check_mutation(
+        &self,
+        isolation_branch: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let active = guard
             .data
             .tasks
             .iter()
             .rev()
-            .find(|task| !task.status.is_terminal())
-            .is_some_and(|task| {
-                task.isolation_branch.as_deref() == Some(branch)
-                    && !task.template.is_some_and(TaskTemplate::is_read_only)
-            })
+            .find(|task| !task.status.is_terminal());
+        if let Some(branch) = isolation_branch {
+            return match active {
+                Some(task)
+                    if task.isolation_branch.as_deref() == Some(branch)
+                        && !task.template.is_some_and(TaskTemplate::is_read_only) =>
+                {
+                    Ok(())
+                }
+                _ => Err("isolated workspace is awaiting review or cleanup"),
+            };
+        }
+        if active.is_some_and(|task| task.template.is_some_and(TaskTemplate::is_read_only)) {
+            return Err(
+                "read-only delegated tasks cannot mutate the workspace or run mutating commands",
+            );
+        }
+        Ok(())
     }
 
     fn report_summary(&self, text: &str) -> String {
@@ -487,6 +502,13 @@ impl TaskBus {
         isolation_branch: Option<String>,
     ) -> Result<TaskRecord, TaskBusError> {
         task_write_fence(&req.allowed_write_globs, &req.forbidden_paths)?;
+        if req.template.is_some_and(TaskTemplate::is_read_only)
+            && (!req.allowed_write_globs.is_empty() || !req.forbidden_paths.is_empty())
+        {
+            return Err(TaskBusError::InvalidInput(
+                "read-only task templates cannot configure write rules".into(),
+            ));
+        }
         if req.prompt.trim().is_empty() {
             return Err(TaskBusError::InvalidInput(
                 "prompt must not be empty".into(),
@@ -1254,6 +1276,71 @@ mod tests {
         let mut build = sample_req("Build", true);
         build.template = Some(TaskTemplate::Build);
         assert!(reloaded.submit_task(build).unwrap().nonce.is_none());
+    }
+
+    #[test]
+    fn readonly_templates_block_mutation_until_terminal() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        for template in [TaskTemplate::Recon, TaskTemplate::Review] {
+            let mut request = sample_req("Read-only task", false);
+            request.template = Some(template);
+            let task = bus.submit_task(request).unwrap();
+            assert_eq!(
+                bus.check_mutation(None),
+                Err(
+                    "read-only delegated tasks cannot mutate the workspace or run mutating commands"
+                )
+            );
+            bus.claim_pending_task(Some(&task.task_id)).unwrap();
+            assert!(bus.check_mutation(None).is_err());
+            bus.finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::Completed,
+                    summary: None,
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(bus.check_mutation(None), Ok(()));
+        }
+        assert_eq!(bus.check_mutation(None), Ok(()));
+    }
+
+    #[test]
+    fn readonly_templates_reject_write_fence_configuration() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        for template in [TaskTemplate::Recon, TaskTemplate::Review] {
+            let mut allowed = sample_req("Read-only task", false);
+            allowed.template = Some(template);
+            allowed.allowed_write_globs.push("src/**".into());
+            assert!(matches!(
+                bus.submit_task(allowed),
+                Err(TaskBusError::InvalidInput(_))
+            ));
+
+            let mut forbidden = sample_req("Read-only task", false);
+            forbidden.template = Some(template);
+            forbidden.forbidden_paths.push("secrets/**".into());
+            assert!(matches!(
+                bus.submit_task(forbidden),
+                Err(TaskBusError::InvalidInput(_))
+            ));
+        }
+        let mut allowed_acceptance = sample_req("Read-only task", false);
+        allowed_acceptance.template = Some(TaskTemplate::Recon);
+        allowed_acceptance
+            .acceptance_commands
+            .push("cargo test".into());
+        assert!(bus.submit_task(allowed_acceptance).is_ok());
     }
 
     #[test]

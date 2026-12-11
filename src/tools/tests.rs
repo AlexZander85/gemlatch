@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod mcp_tests {
     use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+    use crate::task_bus::{SubmitTaskRequest, TaskBus, TaskTemplate};
     use crate::tools::{
         AgentTools, CodeSearchArgs, McpServer, acceptance_guard_timeout_ms, tool_definitions,
     };
@@ -33,6 +34,150 @@ mod mcp_tests {
             .unwrap()
             .with_shell_exec(true);
         (directory, McpServer::new(core, ExecutionGuard::new()))
+    }
+
+    #[tokio::test]
+    async fn non_isolated_readonly_task_blocks_mutation_tools_but_keeps_reads_available() {
+        use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
+        use crate::tools::{
+            PatchEdit, RollbackLastArgs, SafePatchArgs, ScopedExecArgs, ShellExecArgs,
+        };
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("note.txt"), "Inspect this read-only content").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_shell_exec(true)
+            .with_task_bus(bus.clone());
+        let cancel = CancellationToken::new();
+
+        for (template, label) in [
+            (TaskTemplate::Recon, "recon"),
+            (TaskTemplate::Review, "review"),
+        ] {
+            let mut request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+                "prompt": "Inspect only",
+                "template": label
+            }))
+            .unwrap();
+            request.template = Some(template);
+            let task = bus.submit_task(request).unwrap();
+
+            assert!(core.check_mutation().is_err());
+
+            let patch_err = core
+                .safe_patch(
+                    SafePatchArgs {
+                        edits: vec![
+                            PatchEdit {
+                                path: "note.txt".into(),
+                                old_str: "Inspect".into(),
+                                new_str: "Mutated".into(),
+                                expect: None,
+                                expected_sha256: None,
+                                create: false,
+                            },
+                            PatchEdit {
+                                path: "new.txt".into(),
+                                old_str: String::new(),
+                                new_str: "created".into(),
+                                expect: None,
+                                expected_sha256: None,
+                                create: true,
+                            },
+                        ],
+                        verify: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            assert!(patch_err.starts_with("[ERROR]"), "{patch_err}");
+            assert_eq!(
+                fs::read_to_string(root.join("note.txt")).unwrap(),
+                "Inspect this read-only content"
+            );
+            assert!(!root.join("new.txt").exists());
+
+            let rollback_err = core.rollback_last(RollbackLastArgs::default()).await;
+            assert!(rollback_err.starts_with("[ERROR]"), "{rollback_err}");
+
+            let scoped_err = core
+                .scoped_exec(
+                    ScopedExecArgs {
+                        preset: "cargo_check".into(),
+                        args: None,
+                        timeout_ms: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            assert!(scoped_err.starts_with("[ERROR]"), "{scoped_err}");
+
+            let shell_err = core
+                .shell_exec(
+                    ShellExecArgs {
+                        command: "echo should_not_run > ran.txt".into(),
+                        subpath: None,
+                        shell: None,
+                        timeout_ms: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            let shell_json: serde_json::Value = serde_json::from_str(&shell_err).unwrap();
+            assert!(shell_json["error"].as_str().is_some(), "{shell_err}");
+            assert!(!root.join("ran.txt").exists());
+
+            assert!(
+                core.code_search(CodeSearchArgs {
+                    pattern: "Inspect".into(),
+                    subpath: None,
+                    glob: None,
+                    context: Some(0),
+                    max_hits: Some(1),
+                })
+                .contains("Inspect")
+            );
+
+            bus.finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::Completed,
+                    summary: None,
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let after_done = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "note.txt".into(),
+                        old_str: "Inspect".into(),
+                        new_str: "Updated".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                cancel,
+            )
+            .await;
+        assert!(after_done.starts_with("[SNAPSHOT]"), "{after_done}");
     }
 
     #[test]

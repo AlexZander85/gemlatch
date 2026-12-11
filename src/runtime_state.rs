@@ -270,7 +270,17 @@ pub fn new_managed_id() -> String {
 
 pub fn make_directory(path: &Path) -> io::Result<PathBuf> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x0400 != 0 {
+                    return Err(io::Error::other(
+                        "runtime path must not be a link or reparse point",
+                    ));
+                }
+            }
+        }
         Ok(_) => {
             return Err(io::Error::other(
                 "runtime path must be an ordinary directory",
@@ -282,7 +292,13 @@ pub fn make_directory(path: &Path) -> io::Result<PathBuf> {
     let canonical = fs::canonicalize(path)?;
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         let expected = fs::canonicalize(parent)?.join(name);
-        if canonical != expected {
+        #[cfg(windows)]
+        let same_path = canonical
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy());
+        #[cfg(not(windows))]
+        let same_path = canonical == expected;
+        if !same_path {
             return Err(io::Error::other(
                 "runtime directory resolves through a link",
             ));
@@ -354,5 +370,63 @@ fn process_alive(pid: u32) -> bool {
         let alive = GetExitCodeProcess(handle, &mut exit) != 0 && exit == 259;
         CloseHandle(handle);
         alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_directory;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_runtime_directory() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(make_directory(&link).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_existing_directory_with_different_input_case() {
+        let temp = tempdir().unwrap();
+        let actual = temp.path().join("GemLatch");
+        fs::create_dir(&actual).unwrap();
+        let requested = temp.path().join("gemlatch");
+        assert_eq!(
+            make_directory(&requested).unwrap(),
+            fs::canonicalize(actual).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_runtime_directory() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("target");
+        let junction = temp.path().join("junction");
+        fs::create_dir(&target).unwrap();
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let err = make_directory(&junction).unwrap_err();
+        let _ = fs::remove_dir(&junction);
+        assert!(
+            err.to_string().contains("ordinary directory")
+                || err.to_string().contains("reparse point"),
+            "{err}"
+        );
     }
 }

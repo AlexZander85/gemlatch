@@ -106,6 +106,15 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
 }
 
 fn cache_dir() -> io::Result<PathBuf> {
+    if let Some(path) = env::var_os("GEMLATCH_WORKTREE_CACHE") {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Err(io::Error::other(
+            "GEMLATCH_WORKTREE_CACHE must be an absolute path",
+        ));
+    }
     let base = if cfg!(windows) {
         env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {

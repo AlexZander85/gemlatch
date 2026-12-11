@@ -782,15 +782,9 @@ impl AgentTools {
                 "workspace changed before the tool started",
             ));
         }
-        if let Some(branch) = &self.isolation_branch
-            && !self
-                .task_bus
-                .as_ref()
-                .is_some_and(|bus| bus.can_mutate_isolation(branch))
-        {
-            return Err(helpers::problem(
-                "isolated workspace is awaiting review or cleanup",
-            ));
+        if let Some(bus) = &self.task_bus {
+            bus.check_mutation(self.isolation_branch.as_deref())
+                .map_err(helpers::problem)?;
         }
         Ok(())
     }
